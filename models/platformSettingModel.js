@@ -22,6 +22,8 @@ const platformSettingSchema = new mongoose.Schema(
     // changed are stored; the rest read as the recommended values in
     // services/bannerAds/bannerSettings.js.
     bannerAds: { type: mongoose.Schema.Types.Mixed, default: undefined },
+    // When the banner ads folder on Cloudinary was last tidied (services/bannerAds/unusedFiles.js).
+    bannerFilesSweptAt: { type: Date },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   },
   { timestamps: true }

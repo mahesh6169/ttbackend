@@ -4,6 +4,7 @@
 import { jest } from '@jest/globals';
 import cloudinary from '../../utils/cloudinary.js';
 import { BannerAd } from '../../models/bannerAds/index.js';
+import { sweepUnusedBannerFiles } from '../../services/bannerAds/unusedFiles.js';
 import { createUser, createBannerBusiness, createBannerAd, adPicture, adDay } from '../helpers/factories.js';
 import { api } from '../helpers/eventRequests.js';
 
@@ -633,6 +634,44 @@ test('a file picked on the form and then swapped can be removed, but never one a
   expect((await remove('tagtelugudev/threads/someone-elses')).status).toBe(400);
   expect((await remove('tagtelugudev/banner-ads/swapped')).status).toBe(200);
   expect(destroy).toHaveBeenCalledWith('tagtelugudev/banner-ads/swapped', { resource_type: 'image' });
+});
+
+test('the daily tidy-up deletes banner files older than a day that no ad uses, and nothing else', async () => {
+  const ad = await createBannerAd(); // uses two pictures
+  const paused = await createBannerAd({ states: ['NSW'], status: 'paused', tap: { type: 'video', video: video(30) } });
+  const now = Date.now();
+  const hoursAgo = (h) => new Date(now - h * 3600 * 1000).toISOString();
+  const folder = 'tagtelugudev/banner-ads';
+  const inFolder = {
+    image: [
+      { public_id: ad.show.desktop.picture.publicId, created_at: hoursAgo(400) },    // old, but an ad uses it
+      { public_id: paused.show.phone.picture.publicId, created_at: hoursAgo(400) },  // used by a paused ad
+      { public_id: `${folder}/left-behind-last-week`, created_at: hoursAgo(170) },
+      { public_id: `${folder}/picked-an-hour-ago`, created_at: hoursAgo(1) },        // someone may still be on the form
+      { public_id: 'tagtelugudev/banner-ads-other/not-ours', created_at: hoursAgo(900) }, // a look-alike folder
+    ],
+    video: [
+      { public_id: paused.tap.video.publicId, created_at: hoursAgo(50) },            // used as a tapped video
+      { public_id: `${folder}/abandoned-video`, created_at: hoursAgo(30) },
+    ],
+  };
+  const list = jest.spyOn(cloudinary.api, 'resources').mockImplementation(async (opts) => ({ resources: inFolder[opts.resource_type] }));
+  const remove = jest.spyOn(cloudinary.api, 'delete_resources').mockResolvedValue({});
+
+  const out = await sweepUnusedBannerFiles({ now });
+  expect(out).toEqual({ checked: 6, deleted: 2 });
+  expect(list.mock.calls.every(([opts]) => opts.prefix === `${folder}/`)).toBe(true); // only the banner ads folder
+  expect(remove.mock.calls).toEqual([
+    [[`${folder}/left-behind-last-week`], { type: 'upload', resource_type: 'image' }],
+    [[`${folder}/abandoned-video`], { type: 'upload', resource_type: 'video' }],
+  ]);
+
+  // Nothing unused and old enough: nothing is deleted.
+  remove.mockClear();
+  inFolder.image = inFolder.image.slice(0, 2);
+  inFolder.video = inFolder.video.slice(0, 1);
+  expect(await sweepUnusedBannerFiles({ now })).toEqual({ checked: 3, deleted: 0 });
+  expect(remove).not.toHaveBeenCalled();
 });
 
 // ---- The public site until feature 1018 ----

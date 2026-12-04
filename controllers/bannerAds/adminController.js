@@ -20,6 +20,7 @@ import { readBannerSettings, recommendedBannerSettings, BANNER_NUMBERS } from '.
 import { findFullBuckets, placesFor, bucketName, NATIONAL_BUCKET } from '../../services/bannerAds/places.js';
 import { isDay, startOfDay, endOfDay, today, adLabel, daysLeft } from '../../services/bannerAds/adDates.js';
 import { PURPOSES, checkFile, allOk, problemsOf } from '../../services/bannerAds/fileChecks.js';
+import { bannerFolder, sweepUnusedBannerFilesDaily } from '../../services/bannerAds/unusedFiles.js';
 
 // An ad shows in the "Ending soon" list when it ends within this many days.
 const ENDING_SOON_DAYS = 14;
@@ -225,7 +226,6 @@ export const deleteBusiness = async (req, res) => {
 
 // ===== AD MANAGEMENT (feature 1017) =====
 
-const folderName = () => (process.env.NODE_ENV === 'production' ? 'tagtelugu' : 'tagtelugudev');
 const SHAPES = ['desktop', 'phone', 'box'];
 const CLOUDINARY_URL = /^https:\/\/res\.cloudinary\.com\/.+/;
 
@@ -725,7 +725,7 @@ export const uploadAdFile = async (req, res) => {
 
     const resourceType = format === 'mp4' ? 'video' : 'image';
     const result = await uploadToCloudinary(file.buffer, {
-      folder: `${folderName()}/banner-ads`,
+      folder: bannerFolder(),
       resource_type: resourceType,
     });
 
@@ -748,6 +748,9 @@ export const uploadAdFile = async (req, res) => {
       return notOk(checks);
     }
 
+    // Once a day, files in the banner ads folder that no ad uses are tidied away in the background.
+    sweepUnusedBannerFilesDaily();
+
     res.status(201).json({ success: true, asset, checks });
   } catch (error) {
     console.error('Error uploading banner ad file:', error);
@@ -760,7 +763,7 @@ export const uploadAdFile = async (req, res) => {
 export const deleteAdFile = async (req, res) => {
   try {
     const { publicId, resourceType } = req.body || {};
-    if (typeof publicId !== 'string' || !publicId.startsWith(`${folderName()}/banner-ads/`)) {
+    if (typeof publicId !== 'string' || !publicId.startsWith(`${bannerFolder()}/`)) {
       return res.status(400).json({ success: false, message: 'Not a banner ad file.' });
     }
     if ((await adsUsingAsset(publicId)) > 0) {
