@@ -24,6 +24,25 @@ import { PURPOSES, checkFile, allOk, problemsOf } from '../../services/bannerAds
 // An ad shows in the "Ending soon" list when it ends within this many days.
 const ENDING_SOON_DAYS = 14;
 
+// "BIZ-K3F9" / "AD-K3F9XZ": a short random code a person can read out.
+const randomCode = (prefix, length) => `${prefix}-${Math.random().toString(36).slice(2, 2 + length).toUpperCase().padEnd(length, '0')}`;
+
+// Saves a new record under a fresh random code. If the code happens to be taken already (the
+// database refuses a duplicate), it quietly tries another one.
+const createWithCode = async (Model, field, makeCode, data) => {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await Model.create({ ...data, [field]: makeCode() });
+    } catch (error) {
+      const clash = error?.code === 11000 && error?.keyPattern?.[field];
+      if (!clash || attempt >= 5) throw error;
+    }
+  }
+};
+
+// A name as an exact, case-blind match: brackets and other symbols are read as plain letters.
+const exactName = (name) => new RegExp(`^${String(name).trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+
 // ===== BUSINESS MANAGEMENT =====
 
 // Get all businesses
@@ -39,10 +58,15 @@ export const getBusinesses = async (req, res) => {
       ];
     }
     
-    const businesses = await BannerBusiness.find(query)
+    const found = await BannerBusiness.find(query)
       .sort({ createdAt: -1 })
       .lean();
-    
+
+    // How many ads each business has (any status), for the Ads column and the delete button.
+    const counts = await BannerAd.aggregate([{ $group: { _id: '$businessId', count: { $sum: 1 } } }]);
+    const countOf = Object.fromEntries(counts.map((c) => [c._id, c.count]));
+    const businesses = found.map((b) => ({ ...b, adCount: countOf[String(b._id)] || 0 }));
+
     res.json({ success: true, businesses });
   } catch (error) {
     console.error('Error fetching businesses:', error);
@@ -79,9 +103,7 @@ export const createBusiness = async (req, res) => {
     const businessData = req.body;
     
     // Check for duplicate business name
-    const existingBusiness = await BannerBusiness.findOne({ 
-      name: { $regex: new RegExp(`^${businessData.name}$`, 'i') } 
-    });
+    const existingBusiness = await BannerBusiness.findOne({ name: exactName(businessData.name) });
     
     if (existingBusiness) {
       return res.status(400).json({ 
@@ -90,12 +112,8 @@ export const createBusiness = async (req, res) => {
       });
     }
     
-    // Generate businessId automatically
-    const randomStr = Math.random().toString(36).substr(2, 4).toUpperCase();
-    businessData.businessId = `BIZ-${randomStr}`;
-    
-    const business = new BannerBusiness(businessData);
-    await business.save();
+    // The business code is made here, never taken from the form.
+    const business = await createWithCode(BannerBusiness, 'businessId', () => randomCode('BIZ', 4), businessData);
     
     res.status(201).json({ success: true, business });
   } catch (error) {
@@ -113,7 +131,7 @@ export const updateBusiness = async (req, res) => {
     // If updating name, check for duplicates
     if (updates.name) {
       const existingBusiness = await BannerBusiness.findOne({ 
-        name: { $regex: new RegExp(`^${updates.name}$`, 'i') },
+        name: exactName(updates.name),
         businessId: { $ne: id.toUpperCase() } // Exclude current business
       });
       
@@ -341,8 +359,6 @@ const spotFull = (res, full) =>
     full,
   });
 
-const newAdId = () => `AD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-
 // GET /admin/bannerAds/config - everything the ad form and the help page read, so no number is
 // ever typed into the frontend.
 export const getAdConfig = async (req, res) => {
@@ -425,8 +441,7 @@ export const createAd = async (req, res) => {
     }
 
     if (body.copiedFrom) ad.copiedFrom = String(body.copiedFrom).toUpperCase().slice(0, 20);
-    ad.adId = newAdId();
-    const saved = await BannerAd.create(ad);
+    const saved = await createWithCode(BannerAd, 'adId', () => randomCode('AD', 6), ad);
     const byId = await businessesOf([saved]);
     res.status(201).json({ success: true, ad: present(saved, byId[saved.businessId]) });
   } catch (error) {

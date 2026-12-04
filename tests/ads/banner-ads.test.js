@@ -400,6 +400,69 @@ test('the board shows what runs where today, what is booked for later, and what 
   expect(body.endingSoon[0]).toMatchObject({ spotName: 'Local top banner', states: ['VIC', 'NSW'], businessName: 'Sri Krishna Sweets' });
 });
 
+test('the businesses list says how many ads each business has, and a business with ads cannot be deleted', async () => {
+  const admin = await asAdmin();
+  const sweets = await createBannerBusiness({ name: 'Sri Krishna Sweets' });
+  const travel = await createBannerBusiness({ name: 'Namaste Travel' });
+  await createBannerAd({ business: sweets });
+  await createBannerAd({ business: sweets, states: ['NSW'], status: 'paused' });
+
+  const { businesses } = (await api('get', '/api/admin/bannerAds/businesses', admin)).body;
+  const adCount = (name) => businesses.find((b) => b.name === name).adCount;
+  expect(adCount('Sri Krishna Sweets')).toBe(2);
+  expect(adCount('Namaste Travel')).toBe(0);
+
+  expect((await api('delete', `/api/admin/bannerAds/businesses/${sweets.businessId}`, admin)).status).toBe(400);
+  expect((await api('delete', `/api/admin/bannerAds/businesses/${travel.businessId}`, admin)).status).toBe(200);
+});
+
+test('a business gets a random code from the site; a second business with the same name is refused, brackets and capitals included', async () => {
+  const admin = await asAdmin();
+  const add = (name) => api('post', '/api/admin/bannerAds/businesses', admin).send({ name, contact: { email: 'owner@test.dev' }, businessId: 'BIZ-MINE' });
+
+  const first = await add('Desify (our own ads)');
+  expect(first.status).toBe(201);
+  expect(first.body.business.businessId).toMatch(/^BIZ-[A-Z0-9]{4}$/);
+  expect(first.body.business.businessId).not.toBe('BIZ-MINE'); // a code sent by the form is ignored
+
+  for (const name of ['Desify (our own ads)', 'DESIFY (OUR OWN ADS)', '  Desify (our own ads) ']) {
+    const again = await add(name);
+    expect(again.status).toBe(400);
+    expect(again.body.message).toBe('A business with this name already exists');
+  }
+  expect((await add('Desify our own ads')).status).toBe(201); // a different name
+  expect((await add('C++ Tutors (Perth) [new]')).status).toBe(201); // symbols no longer break the check
+  expect((await add('c++ tutors (perth) [new]')).status).toBe(400);
+
+  // Renaming one business to another's name is refused too; keeping its own name is fine.
+  const id = first.body.business.businessId;
+  const put = (name) => api('put', `/api/admin/bannerAds/businesses/${id}`, admin).send({ name });
+  expect((await put('desify OUR own ads')).status).toBe(400);
+  expect((await put('Desify (our own ads)')).status).toBe(200);
+});
+
+test('when a new random code is already taken, the site quietly picks another one', async () => {
+  const admin = await asAdmin();
+  const business = await createBannerBusiness({ businessId: 'BIZ-AAAA' });
+  const taken = await createBannerAd({ business, adId: 'AD-AAAAAA', states: ['NSW'] });
+
+  // Math.random is made to give the taken code twice, then a free one.
+  const values = [10 / 36 + 10 / 36 ** 2 + 10 / 36 ** 3 + 10 / 36 ** 4 + 10 / 36 ** 5 + 10 / 36 ** 6 + 1e-12];
+  const random = jest.spyOn(Math, 'random');
+  random.mockReturnValueOnce(values[0]).mockReturnValueOnce(values[0]);
+
+  const made = await api('post', '/api/admin/bannerAds/businesses', admin).send({ name: 'Second Co', contact: { email: 'b@test.dev' } });
+  expect(made.status).toBe(201);
+  expect(made.body.business.businessId).not.toBe('BIZ-AAAA');
+  expect(random.mock.calls.length).toBeGreaterThanOrEqual(3);
+
+  random.mockReturnValueOnce(values[0]).mockReturnValueOnce(values[0]);
+  const ad = await post(admin, adBody(business));
+  expect(ad.status).toBe(201);
+  expect(ad.body.ad.adId).not.toBe(taken.adId);
+  expect(await BannerAd.countDocuments()).toBe(2);
+});
+
 // ---- File checks ----
 
 // Stands in for Cloudinary: reports the given facts for whatever is uploaded.
