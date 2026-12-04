@@ -62,33 +62,27 @@ import { getAdminSettings, updateAdminSettings } from '../controllers/platformSe
 
 // Banner Ad Controllers
 import {
-  // Business management
   getBusinesses,
   getBusinessById,
   createBusiness,
   updateBusiness,
   deleteBusiness,
-  // Placement management
-  getPlacements,
-  getPlacementById,
-  createPlacement,
-  updatePlacement,
-  deletePlacement,
-  // Ad management
+  getAdConfig,
+  getBoard,
   getAds,
   getAdById,
   createAd,
   updateAd,
+  changeAdStatus,
   deleteAd,
-  // Metrics
   getMetrics,
   getMetricsByBusiness,
   getMetricsByPlacement,
-  checkExpiredAds,
-  // Image upload
-  uploadBannerImages,
-  deleteBannerImage
+  uploadAdFile,
+  deleteAdFile
 } from '../controllers/bannerAds/adminController.js';
+import { getBannerSettings, updateBannerSettings, resetBannerSettings } from '../controllers/bannerAds/settingsController.js';
+import { bannerUploadMiddleware } from '../middlewares/bannerUploadConfig.js';
 
 const router = express.Router();
 
@@ -129,6 +123,10 @@ router.put('/events/:eventId/platform-fee', authAdminMiddleware, updateEventPlat
 // Platform settings - site-wide switches (Admin Only)
 router.get('/platform-settings', authAdminMiddleware, getAdminSettings);
 router.put('/platform-settings', authAdminMiddleware, updateAdminSettings);
+// Platform settings > Banner Ads: spot switches, numbers and their safeguards (feature 1017)
+router.get('/platform-settings/banner-ads', authAdminMiddleware, getBannerSettings);
+router.put('/platform-settings/banner-ads', authAdminMiddleware, updateBannerSettings);
+router.post('/platform-settings/banner-ads/reset', authAdminMiddleware, resetBannerSettings);
 
 // ✅ Thread management routes (Admin Only)
 router.get('/threads/manage', authAdminMiddleware, getManageThreads);
@@ -144,30 +142,24 @@ router.post('/bannerAds/businesses', authAdminMiddleware, createBusiness);
 router.put('/bannerAds/businesses/:id', authAdminMiddleware, updateBusiness);
 router.delete('/bannerAds/businesses/:id', authAdminMiddleware, deleteBusiness);
 
-// Placement management
-router.get('/bannerAds/placements', authAdminMiddleware, getPlacements);
-router.get('/bannerAds/placements/:id', authAdminMiddleware, getPlacementById);
-router.post('/bannerAds/placements', authAdminMiddleware, createPlacement);
-router.put('/bannerAds/placements/:id', authAdminMiddleware, updatePlacement);
-router.delete('/bannerAds/placements/:id', authAdminMiddleware, deletePlacement);
-
-// Ad management
+// Ad management (feature 1017): three fixed spots, places counted from the ads
+router.get('/bannerAds/config', authAdminMiddleware, getAdConfig);
+router.get('/bannerAds/board', authAdminMiddleware, getBoard);
 router.get('/bannerAds/ads', authAdminMiddleware, getAds);
 router.get('/bannerAds/ads/:id', authAdminMiddleware, getAdById);
-router.post('/bannerAds/ads', authAdminMiddleware, multerMiddleware, createAd);
-router.put('/bannerAds/ads/:id', authAdminMiddleware, multerMiddleware, updateAd);
+router.post('/bannerAds/ads', authAdminMiddleware, createAd);
+router.put('/bannerAds/ads/:id', authAdminMiddleware, updateAd);
+router.patch('/bannerAds/ads/:id/status', authAdminMiddleware, changeAdStatus);
 router.delete('/bannerAds/ads/:id', authAdminMiddleware, deleteAd);
 
 // Metrics
 router.get('/bannerAds/metrics', authAdminMiddleware, getMetrics);
 router.get('/bannerAds/metrics/business/:businessId', authAdminMiddleware, getMetricsByBusiness);
 router.get('/bannerAds/metrics/placement/:placementId', authAdminMiddleware, getMetricsByPlacement);
-// Check expired ads
-router.post('/bannerAds/check-expired', authAdminMiddleware, checkExpiredAds);
 
-// Image uploads
-router.post('/bannerAds/upload-images', authAdminMiddleware, multerMiddleware, uploadBannerImages);
-router.post('/bannerAds/delete-image', authAdminMiddleware, deleteBannerImage);
+// Banner ad files: pictures, moving banners (MP4), menus / flyers (PDF or picture), tapped videos
+router.post('/bannerAds/upload', authAdminMiddleware, bannerUploadMiddleware, uploadAdFile);
+router.post('/bannerAds/delete-asset', authAdminMiddleware, deleteAdFile);
 
 // ✅ Partner Store management routes (Admin Only) - specific routes before :id
 router.get('/dailydeals/partners-dropdown', authAdminMiddleware, getPartnersDropdown);

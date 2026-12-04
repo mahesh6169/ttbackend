@@ -19,7 +19,7 @@ const BannerMetricsSchema = new mongoose.Schema({
   placementId: { 
     type: String, 
     required: true,
-    ref: 'BannerPlacement'
+    // the spot id (NATIONAL, LOCAL_TOP, IN_LIST)
   },
   state: { 
     type: String, 

@@ -1,4 +1,4 @@
-import { BannerAd, BannerPlacement, BannerMetrics } from '../../models/bannerAds/index.js';
+import { BannerAd, BannerMetrics } from '../../models/bannerAds/index.js';
 import { AU_STATES } from '../../models/bannerAds/bannerEnum.js';
 
 // Helper function to get user state
@@ -17,308 +17,62 @@ const getUserState = (req) => {
   return null;
 };
 
-// Get ads for a specific placement
+// GET /api/bannerAds/serve/:placement
+// The public site still asks for the old spot names (TOP-P1, LEFT, ...). Until the visitor side
+// is rebuilt (feature 1018) every request gets "no ad", which the site shows as an empty spot.
 export const serveAds = async (req, res) => {
-  try {
-    const { placement } = req.params;
-    const userState = getUserState(req);
-    const userAgent = req.headers['user-agent'] || '';
-    // Better mobile detection - check for common mobile indicators
-    const device = /mobile|android|iphone|ipad|phone|tablet|kindle|silk|blackberry|opera mini|opera mobi/i.test(userAgent) ? 'mobile' : 'desktop';
-    
-    console.log('=== SERVE ADS REQUEST ===');
-    console.log('Placement:', placement);
-    console.log('Device:', device);
-    
-    // Get placement details
-    const placementDoc = await BannerPlacement.findOne({ 
-      placementId: placement.toUpperCase()
-    });
-    
-    if (!placementDoc) {
-      return res.status(404).json({ 
-        success: false, 
-        message: 'Placement not found or inactive' 
-      });
-    }
-    
-    console.log('Current rotation index:', placementDoc.rotationIndex || 0);
-    console.log('Assigned ads:', placementDoc.assignedAds?.length || 0);
-    
-    // Check if placement has assigned ads
-    if (!placementDoc.assignedAds || placementDoc.assignedAds.length === 0) {
-      console.log('No assigned ads for this placement');
-      return res.json({ 
-        success: true, 
-        placement: placement.toUpperCase(),
-        ads: [] 
-      });
-    }
-    
-    const now = new Date();
-    let selectedAds = [];
-    
-    // Get current rotation index
-    const currentIndex = placementDoc.rotationIndex || 0;
-    
-    // All placements use rotation - get the ad ID from assignedAds array using rotation index
-    const assignedAdIndex = currentIndex % placementDoc.assignedAds.length;
-    const assignedAd = placementDoc.assignedAds[assignedAdIndex];
-    
-    // Fetch the actual ad
-    const ad = await BannerAd.findOne({ 
-      adId: assignedAd.adId,
-      status: 'active',
-      'schedule.startAt': { $lte: now },
-      'schedule.endAt': { $gte: now }
-    }).populate('businessId', 'name status').lean();
-    
-    // Validate the ad
-    if (ad && ad.businessId && ad.businessId.status === 'active') {
-      // Check state targeting
-      const stateValid = !ad.targetStates || ad.targetStates.length === 0 || 
-                        (userState && ad.targetStates.includes(userState));
-      
-      // Check caps
-      const capsValid = (!ad.caps?.maxImpressions || ad.counters?.impressions < ad.caps.maxImpressions) &&
-                       (!ad.caps?.maxClicks || ad.counters?.clicks < ad.caps.maxClicks);
-      
-      if (stateValid && capsValid) {
-        selectedAds = [ad];
-        console.log(`Selected ad: ${ad.adId} from assignedAds[${assignedAdIndex}]`);
-      } else {
-        console.log(`Ad ${ad.adId} failed validation - state: ${stateValid}, caps: ${capsValid}`);
-      }
-    } else {
-      console.log(`Ad ${assignedAd.adId} not found or inactive`);
-    }
-    
-    // Always update rotation index for next request
-    await BannerPlacement.updateOne(
-      { placementId: placement.toUpperCase() },
-      { 
-        rotationIndex: (currentIndex + 1) % placementDoc.assignedAds.length,
-        [`assignedAds.${assignedAdIndex}.lastServed`]: new Date()
-      }
-    );
-    
-    if (selectedAds.length === 0) {
-      return res.json({ 
-        success: true, 
-        placement: placement.toUpperCase(),
-        ads: [] 
-      });
-    }
-    
-    // Format response
-    const formattedAds = selectedAds.map(ad => {
-      const creative = ad.creative;
-      const isMobile = device === 'mobile';
-      
-      // Get the appropriate resolution data
-      let resolutionData;
-      if (isMobile) {
-        // On mobile, only use mobile creative if it exists
-        if (creative.mobile) {
-          resolutionData = creative.mobile;
-        } else {
-          return null; // Skip this ad on mobile if no mobile creative
-        }
-      } else {
-        // On desktop, only use desktop creative
-        if (creative.desktop) {
-          resolutionData = creative.desktop;
-        } else {
-          return null; // Skip if no desktop creative
-        }
-      }
-      
-      // Format images with shared alt text and destination
-      const formattedImages = resolutionData.images.map(img => ({
-        imageUrl: img.imageUrl,
-        altText: resolutionData.altText,
-        destinationType: resolutionData.destination?.type || 'external',
-        destinationUrl: resolutionData.destination?.url || ''
-      }));
-      
-      return {
-        adId: ad.adId,
-        businessName: ad.businessId.name,
-        images: formattedImages
-      };
-    }).filter(ad => ad !== null);
-    
-    // Add cache control headers to prevent caching
-    res.set({
-      'Cache-Control': 'no-store, no-cache, must-revalidate, proxy-revalidate',
-      'Pragma': 'no-cache',
-      'Expires': '0',
-      'Surrogate-Control': 'no-store'
-    });
-    
-    
-    res.json({
-      success: true,
-      placement: placement.toUpperCase(),
-      ads: formattedAds
-    });
-    
-  } catch (error) {
-    console.error('Error serving ads:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: 'Error serving ads',
-      error: error.message 
-    });
-  }
+  res.set('Cache-Control', 'no-store');
+  res.json({ success: true, placement: String(req.params.placement || '').toUpperCase(), ads: [] });
 };
 
+const deviceOf = (req) => (/mobile|android|iphone|ipad/i.test(req.headers['user-agent'] || '') ? 'mobile' : 'desktop');
 
-// Track impression
+// Adds one view or one tap to the ad and to its daily numbers.
+const count = async (req, field) => {
+  const ad = await BannerAd.findOneAndUpdate(
+    { adId: String(req.params.adId || '').toUpperCase() },
+    { $inc: { [`counters.${field}`]: 1 } },
+    { new: true }
+  );
+  if (!ad) return null;
+  const state = getUserState(req);
+  await BannerMetrics.findOneAndUpdate(
+    {
+      date: new Date().toISOString().split('T')[0],
+      adId: ad.adId,
+      businessId: ad.businessId,
+      placementId: ad.spot,
+      state: AU_STATES.includes(state) ? state : 'ALL',
+      device: deviceOf(req),
+    },
+    { $inc: { [field]: 1 } },
+    { upsert: true, setDefaultsOnInsert: true }
+  );
+  return ad;
+};
+
+// POST /api/bannerAds/impression/:adId
 export const trackImpression = async (req, res) => {
   try {
-    const { adId } = req.params;
-    const userState = getUserState(req) || 'UNKNOWN';
-    const device = req.headers['user-agent']?.includes('Mobile') ? 'mobile' : 'desktop';
-    
-    // Update ad counter
-    const ad = await BannerAd.findOneAndUpdate(
-      { adId: adId.toUpperCase() },
-      { $inc: { 'counters.impressions': 1 } },
-      { new: true }
-    );
-    
-    if (!ad) {
-      return res.status(404).json({ 
-        success: false, 
-        message: 'Ad not found' 
-      });
-    }
-    
-    // Update metrics (daily rollup)
-    const today = new Date().toISOString().split('T')[0];
-    await BannerMetrics.findOneAndUpdate(
-      {
-        date: today,
-        adId: ad.adId,
-        businessId: ad.businessId,
-        placementId: ad.placements[0], // Primary placement
-        state: userState,
-        device: device
-      },
-      {
-        $inc: { impressions: 1 }
-      },
-      {
-        upsert: true,
-        setDefaultsOnInsert: true
-      }
-    );
-    
-    // Check if we need to pause due to caps
-    if (ad.caps?.maxImpressions && ad.counters.impressions >= ad.caps.maxImpressions) {
-      await BannerAd.updateOne(
-        { adId: ad.adId },
-        { status: 'paused', $push: { notes: `Auto-paused: Reached impression cap on ${new Date().toISOString()}` } }
-      );
-    }
-    
+    const ad = await count(req, 'impressions');
+    if (!ad) return res.status(404).json({ success: false, message: 'Ad not found' });
     res.json({ success: true });
-    
   } catch (error) {
     console.error('Error tracking impression:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: 'Error tracking impression' 
-    });
+    res.status(500).json({ success: false, message: 'Error tracking impression' });
   }
 };
 
-// Track click and redirect
+// GET /api/bannerAds/click/:adId - counts the tap; a link ad is then sent on to its address.
 export const trackClick = async (req, res) => {
   try {
-    const { adId } = req.params;
-    const userState = getUserState(req) || 'UNKNOWN';
-    const device = req.headers['user-agent']?.includes('Mobile') ? 'mobile' : 'desktop';
-    
-    // Update ad counter
-    const ad = await BannerAd.findOneAndUpdate(
-      { adId: adId.toUpperCase() },
-      { $inc: { 'counters.clicks': 1 } },
-      { new: true }
-    );
-    
-    if (!ad) {
-      return res.status(404).json({ 
-        success: false, 
-        message: 'Ad not found' 
-      });
-    }
-    
-    // Update metrics
-    const today = new Date().toISOString().split('T')[0];
-    await BannerMetrics.findOneAndUpdate(
-      {
-        date: today,
-        adId: ad.adId,
-        businessId: ad.businessId,
-        placementId: ad.placements[0],
-        state: userState,
-        device: device
-      },
-      {
-        $inc: { clicks: 1 }
-      },
-      {
-        upsert: true,
-        setDefaultsOnInsert: true
-      }
-    );
-    
-    // Check if we need to pause due to caps
-    if (ad.caps?.maxClicks && ad.counters.clicks >= ad.caps.maxClicks) {
-      await BannerAd.updateOne(
-        { adId: ad.adId },
-        { status: 'paused', $push: { notes: `Auto-paused: Reached click cap on ${new Date().toISOString()}` } }
-      );
-    }
-    
-    // Get destination URL from the appropriate resolution
-    const creative = ad.creative;
-    const isMobile = device === 'mobile';
-    
-    // Get the appropriate resolution data
-    let resolutionData;
-    if (isMobile && creative.mobile) {
-      resolutionData = creative.mobile;
-    } else if (creative.desktop) {
-      resolutionData = creative.desktop; // Fallback to desktop
-    } else {
-      return res.json({ 
-        success: true, 
-        message: 'Click tracked successfully, but no resolution data found' 
-      });
-    }
-    
-    const destinationUrl = resolutionData.destination?.url;
-    
-    if (!destinationUrl) {
-      // No destination URL - just return success for click tracking
-      return res.json({ 
-        success: true, 
-        message: 'Click tracked successfully' 
-      });
-    }
-    
-    // Redirect to destination
-    res.redirect(destinationUrl);
-    
+    const ad = await count(req, 'clicks');
+    if (!ad) return res.status(404).json({ success: false, message: 'Ad not found' });
+    if (ad.tap?.type === 'link' && ad.tap.url) return res.redirect(ad.tap.url);
+    res.json({ success: true, message: 'Click tracked successfully' });
   } catch (error) {
     console.error('Error tracking click:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: 'Error tracking click' 
-    });
+    res.status(500).json({ success: false, message: 'Error tracking click' });
   }
 };
 

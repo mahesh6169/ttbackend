@@ -1,157 +1,82 @@
+// One banner ad (feature 1017): one business, one spot, its states, its dates, what shows in
+// the spot and what a tap does. Places are not stored anywhere - "how many ads hold a place" is
+// counted from the ads themselves (services/bannerAds/places.js).
 import mongoose from 'mongoose';
-import { BANNER_STATUS, DESTINATION_TYPE, AU_STATES } from './bannerEnum.js';
+import { BANNER_STATUS, SPOT_IDS, SHOW_KINDS, TAP_TYPES, FILE_RULES } from './bannerEnum.js';
 
-// Destination sub-schema
-const DestinationSchema = new mongoose.Schema({
-  type: { 
-    type: String, 
-    enum: DESTINATION_TYPE, 
-    required: true 
-  },
-  url: { 
-    type: String, 
-    required: false
-  }
+// A file on Cloudinary, with the facts read at upload time.
+const AssetSchema = new mongoose.Schema({
+  url: { type: String, required: true },
+  publicId: { type: String, required: true },
+  resourceType: { type: String, enum: ['image', 'video', 'raw'], default: 'image' },
+  format: { type: String },
+  width: { type: Number },
+  height: { type: Number },
+  bytes: { type: Number },
+  duration: { type: Number }, // seconds, videos only
+  pages: { type: Number },    // PDFs only
+  originalFilename: { type: String },
 }, { _id: false });
 
-// Image sub-schema - just URL and order for carousel images
-const ImageSchema = new mongoose.Schema({
-  imageUrl: { 
-    type: String, 
-    required: true
-  },
-  order: {
-    type: Number,
-    default: 0
-  },
-  originalFilename: {
-    type: String,
-    required: false
-  }
-}, { _id: false });
-
-// Resolution sub-schema for desktop/mobile
-const ResolutionSchema = new mongoose.Schema({
-  images: {
-    type: [ImageSchema],
-    required: true,
-    validate: {
-      validator: function(v) {
-        return v && v.length > 0;
-      },
-      message: 'At least one image is required'
-    }
-  },
-  altText: {
-    type: String,
-    required: true
-  },
-  destination: {
-    type: DestinationSchema,
-    required: true
-  }
-}, { _id: false });
-
-// Variant sub-schema for creative with separate desktop/mobile
-const VariantSchema = new mongoose.Schema({
-  desktop: {
-    type: ResolutionSchema,
-    required: true
-  },
-  mobile: {
-    type: ResolutionSchema,
-    required: false
-  }
+// What shows for one shape: always a still picture; a video too when the ad is a moving banner
+// (the picture is then the loading / reduced-motion backup).
+const ShapeSchema = new mongoose.Schema({
+  picture: { type: AssetSchema },
+  video: { type: AssetSchema },
 }, { _id: false });
 
 const BannerAdSchema = new mongoose.Schema({
-  adId: { 
-    type: String, 
-    required: true, 
-    unique: true,
-    uppercase: true
-  },
-  name: {
-    type: String,
-    required: true,
-    trim: true
-  },
-  businessId: { 
-    type: String, 
-    required: true,
-    ref: 'BannerBusiness'
-  },
-  placements: { 
-    type: [String], 
-    required: true,
-    validate: {
-      validator: function(v) {
-        return v && v.length > 0;
-      },
-      message: 'At least one placement is required'
-    }
-  },
-  
-  targetStates: { 
-    type: [String], 
-    default: []
-  },
-  
+  adId: { type: String, required: true, unique: true, uppercase: true },
+  name: { type: String, required: true, trim: true, maxlength: FILE_RULES.nameMax },
+  // Read out by screen readers in place of the picture.
+  description: { type: String, trim: true, default: '', maxlength: FILE_RULES.descriptionMax },
+  // The business's Mongo _id, kept as a string (as before).
+  businessId: { type: String, required: true, ref: 'BannerBusiness' },
+
+  spot: { type: String, enum: SPOT_IDS, required: true },
+  // Local spots: the states it is booked for. National strip: always empty.
+  states: { type: [String], default: [] },
+
   schedule: {
-    startAt: { 
-      type: Date, 
-      required: true 
-    },
-    endAt: { 
-      type: Date, 
-      required: true
-    }
-  },
-  
-  status: { 
-    type: String, 
-    enum: BANNER_STATUS, 
-    default: "paused",
-    required: true
+    // Calendar days on the Sydney clock, "YYYY-MM-DD".
+    startDate: { type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ },
+    endDate: { type: String, required: true, match: /^\d{4}-\d{2}-\d{2}$/ },
+    // The same two days as moments: start of the start day, end of the end day.
+    startAt: { type: Date, required: true },
+    endAt: { type: Date, required: true },
   },
 
-  creative: {
-    type: VariantSchema,
-    required: true
+  status: { type: String, enum: BANNER_STATUS, default: 'active', required: true },
+  endedAt: { type: Date },
+
+  show: {
+    kind: { type: String, enum: SHOW_KINDS, required: true, default: 'still' },
+    desktop: { type: ShapeSchema },
+    phone: { type: ShapeSchema },
+    box: { type: ShapeSchema },
   },
 
-
-  caps: {
-    maxImpressions: { 
-      type: Number
-    },
-    maxClicks: { 
-      type: Number
-    }
+  tap: {
+    type: { type: String, enum: TAP_TYPES, required: true, default: 'none' },
+    url: { type: String, trim: true },   // link
+    phone: { type: String, trim: true }, // call / whatsapp
+    file: { type: AssetSchema },         // menu or flyer
+    video: { type: AssetSchema },        // full-screen video
   },
 
   counters: {
-    impressions: { 
-      type: Number, 
-      default: 0
-    },
-    clicks: { 
-      type: Number, 
-      default: 0
-    }
-  }
-}, { 
-  timestamps: true 
+    impressions: { type: Number, default: 0 },
+    clicks: { type: Number, default: 0 },
+  },
+
+  // Set by "Book again": the ad this one was copied from.
+  copiedFrom: { type: String },
+}, {
+  timestamps: true,
 });
 
-
-// Indexes
-BannerAdSchema.index({ status: 1, 'schedule.startAt': 1, 'schedule.endAt': 1 });
-BannerAdSchema.index({ placements: 1 });
-BannerAdSchema.index({ targetStates: 1 });
+BannerAdSchema.index({ spot: 1, status: 1, 'schedule.endAt': 1 });
 BannerAdSchema.index({ businessId: 1 });
-BannerAdSchema.index({ 'counters.impressions': 1, 'caps.maxImpressions': 1 });
-BannerAdSchema.index({ 'counters.clicks': 1, 'caps.maxClicks': 1 });
 
 const BannerAd = mongoose.model('BannerAd', BannerAdSchema);
 export default BannerAd;

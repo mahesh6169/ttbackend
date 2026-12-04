@@ -13,7 +13,8 @@ import Campaign from '../../models/coupons/campaign.js';
 import Advert from '../../models/advertModel.js';
 import PartnerStore from '../../models/dailydeals/partnerStore.js';
 import DailyDeal from '../../models/dailydeals/dailyDeal.js';
-import { BannerBusiness, BannerPlacement, BannerAd } from '../../models/bannerAds/index.js';
+import { BannerBusiness, BannerAd } from '../../models/bannerAds/index.js';
+import { startOfDay, endOfDay, today } from '../../services/bannerAds/adDates.js';
 
 // The fake API key apiKeyAuth accepts in test env (from .env.test). Attach to every request.
 export const API_KEY = process.env.FRONTEND_API_KEY;
@@ -225,45 +226,54 @@ const campaignBase = (store, owner, overrides) => {
 export const createCampaign = (store, owner, overrides = {}) =>
   Campaign.create(campaignBase(store, owner, overrides));
 
-// A servable side-rail banner ad for a placement ('LEFT' / 'RIGHT'): an active national ad
-// (empty targetStates -> serves to everyone) inside a wide schedule window, plus the
-// BannerPlacement doc the serve endpoint looks up by placementId. The frontend LeftAd/RightAd
-// fetch /bannerAds/serve/<placement>; with this seeded, the rails render on desktop. Used by
-// the layout-tiers spec to prove the rails are desktop-only (lg+).
-const AD_IMAGE_URL =
-  'https://res.cloudinary.com/dtvrbdvkx/image/upload/v1764066113/ogshare_v4_psldb7.jpg';
-export const createBannerRailAd = async (placementId, overrides = {}) => {
-  const business = await BannerBusiness.create({
+// Banner ads (feature 1017). A business, and an ad saved straight through the model: a still
+// picture on the Local top banner for Victoria, active, running from yesterday for 30 days unless
+// the overrides say otherwise. Dates are "YYYY-MM-DD" days on the Sydney clock.
+const AD_PICTURE = (shape) => ({
+  url: `https://res.cloudinary.com/demo/image/upload/v1/tagtelugudev/banner-ads/${shape}.jpg`,
+  publicId: `tagtelugudev/banner-ads/${shape}-${uniq()}`,
+  resourceType: 'image',
+  format: 'jpg',
+  width: shape === 'box' ? 600 : shape === 'phone' ? 640 : 1456,
+  height: shape === 'box' ? 500 : shape === 'phone' ? 100 : 180,
+  bytes: 120000,
+});
+export const adPicture = AD_PICTURE;
+
+export const createBannerBusiness = (overrides = {}) =>
+  BannerBusiness.create({
     businessId: `BIZ-${uniq()}`.toUpperCase(),
-    name: 'E2E Ads Co',
+    name: `Ads Co ${uniq()}`,
     contact: { email: `ads_${uniq()}@test.dev` },
     status: 'active',
-  });
-  const adId = `AD-${placementId}-${uniq()}`.toUpperCase();
-  const ad = await BannerAd.create({
-    adId,
-    name: `E2E ${placementId} Ad`,
-    businessId: String(business._id),
-    placements: [placementId],
-    targetStates: [],
-    schedule: { startAt: new Date('2020-01-01'), endAt: new Date('2999-01-01') },
-    status: 'active',
-    creative: {
-      desktop: {
-        images: [{ imageUrl: AD_IMAGE_URL, order: 0 }],
-        altText: `E2E ${placementId} advertisement`,
-        destination: { type: 'external', url: 'https://example.com' },
-      },
-    },
     ...overrides,
   });
-  await BannerPlacement.create({
-    placementId,
-    name: `E2E ${placementId} placement`,
-    assignedAds: [{ adId, order: 0 }],
-    rotationIndex: 0,
+
+export const createBannerAd = async (overrides = {}) => {
+  const { business: givenBusiness, startDate, endDate, ...rest } = overrides;
+  const business = givenBusiness || (await createBannerBusiness());
+  const spot = rest.spot || 'LOCAL_TOP';
+  const start = startDate || adDay(-1);
+  const end = endDate || adDay(30);
+  const shapes = spot === 'IN_LIST' ? ['box'] : ['desktop', 'phone'];
+  return BannerAd.create({
+    adId: `AD-${uniq()}`.toUpperCase(),
+    name: 'Test Ad',
+    businessId: String(business._id),
+    spot,
+    states: spot === 'NATIONAL' ? [] : ['VIC'],
+    schedule: { startDate: start, endDate: end, startAt: startOfDay(start), endAt: endOfDay(end) },
+    status: 'active',
+    show: { kind: 'still', ...Object.fromEntries(shapes.map((s) => [s, { picture: AD_PICTURE(s) }])) },
+    tap: { type: 'none' },
+    ...rest,
   });
-  return ad;
+};
+
+// A calendar day on the Sydney clock, `offset` days from today (-1 = yesterday).
+export const adDay = (offset = 0) => {
+  const [y, m, d] = today().split('-').map(Number);
+  return new Date(Date.UTC(y, m - 1, d + offset)).toISOString().slice(0, 10);
 };
 
 // A partner store (deals vertical) owned by `owner`. partnerstoreId must be a unique uppercase
