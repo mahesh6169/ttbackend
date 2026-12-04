@@ -97,24 +97,72 @@ export const getBusinessById = async (req, res) => {
   }
 };
 
-// Create new business
+// The duplicate rules for a business (owner decision 2026-12-04), used when one is created and
+// when one is edited (leaving the business itself out):
+//  - the same name is refused (capitals, outer spaces and symbols make no difference)
+//  - the same ABN is refused (digits compared, so spaces make no difference)
+//  - the same email is allowed only after the admin confirms, because one person or agency can
+//    properly look after two businesses
+// Returns null when all is well, or { status, body } to send back.
+const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const digitsOf = (value) => String(value || '').replace(/\D/g, '');
+
+const businessProblem = async (data, { exceptId, confirmSharedEmail } = {}) => {
+  const others = exceptId ? { businessId: { $ne: exceptId } } : {};
+
+  if (data.name !== undefined) {
+    if (!String(data.name).trim()) return { status: 400, body: { success: false, message: 'Give the business a name.' } };
+    if (await BannerBusiness.findOne({ ...others, name: exactName(data.name) })) {
+      return { status: 400, body: { success: false, code: 'NAME_IN_USE', message: 'A business with this name already exists' } };
+    }
+  }
+
+  const abn = digitsOf(data.abn);
+  if (abn) {
+    const withAbn = await BannerBusiness.find({ ...others, abn: { $nin: [null, ''] } }).select('name abn').lean();
+    const same = withAbn.find((b) => digitsOf(b.abn) === abn);
+    if (same) {
+      return { status: 400, body: { success: false, code: 'ABN_IN_USE', message: `This ABN is already used by ${same.name}. An ABN belongs to one business.` } };
+    }
+  }
+
+  const email = data.contact?.email === undefined ? undefined : String(data.contact.email).trim().toLowerCase();
+  if (email !== undefined) {
+    if (!EMAIL_SHAPE.test(email)) {
+      return { status: 400, body: { success: false, message: 'Enter a full email address, for example name@business.com.au' } };
+    }
+    if (confirmSharedEmail !== true) {
+      const same = await BannerBusiness.findOne({ ...others, 'contact.email': email }).select('name').lean();
+      if (same) {
+        return {
+          status: 409,
+          body: {
+            success: false,
+            code: 'EMAIL_IN_USE',
+            usedBy: same.name,
+            message: `This email is already used by ${same.name}. Save anyway?`,
+          },
+        };
+      }
+    }
+  }
+  return null;
+};
+
+// Create new business. body.confirmSharedEmail: true = the admin has said yes to sharing an email.
 export const createBusiness = async (req, res) => {
   try {
-    const businessData = req.body;
-    
-    // Check for duplicate business name
-    const existingBusiness = await BannerBusiness.findOne({ name: exactName(businessData.name) });
-    
-    if (existingBusiness) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'A business with this name already exists' 
-      });
-    }
-    
+    const { confirmSharedEmail, businessId: ignored, ...businessData } = req.body || {};
+    if (businessData.name === undefined) businessData.name = '';
+    if (!businessData.contact) businessData.contact = { email: '' };
+    if (businessData.contact.email === undefined) businessData.contact.email = '';
+
+    const problem = await businessProblem(businessData, { confirmSharedEmail });
+    if (problem) return res.status(problem.status).json(problem.body);
+
     // The business code is made here, never taken from the form.
     const business = await createWithCode(BannerBusiness, 'businessId', () => randomCode('BIZ', 4), businessData);
-    
+
     res.status(201).json({ success: true, business });
   } catch (error) {
     console.error('Error creating business:', error);
@@ -125,34 +173,22 @@ export const createBusiness = async (req, res) => {
 // Update business
 export const updateBusiness = async (req, res) => {
   try {
-    const { id } = req.params;
-    const updates = req.body;
-    
-    // If updating name, check for duplicates
-    if (updates.name) {
-      const existingBusiness = await BannerBusiness.findOne({ 
-        name: exactName(updates.name),
-        businessId: { $ne: id.toUpperCase() } // Exclude current business
-      });
-      
-      if (existingBusiness) {
-        return res.status(400).json({ 
-          success: false, 
-          message: 'A business with this name already exists' 
-        });
-      }
-    }
-    
+    const id = req.params.id.toUpperCase();
+    const { confirmSharedEmail, businessId: ignored, ...updates } = req.body || {};
+
+    const problem = await businessProblem(updates, { exceptId: id, confirmSharedEmail });
+    if (problem) return res.status(problem.status).json(problem.body);
+
     const business = await BannerBusiness.findOneAndUpdate(
-      { businessId: id.toUpperCase() },
+      { businessId: id },
       updates,
       { new: true, runValidators: true }
     );
-    
+
     if (!business) {
       return res.status(404).json({ success: false, message: 'Business not found' });
     }
-    
+
     res.json({ success: true, business });
   } catch (error) {
     console.error('Error updating business:', error);

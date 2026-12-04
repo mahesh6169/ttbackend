@@ -418,7 +418,8 @@ test('the businesses list says how many ads each business has, and a business wi
 
 test('a business gets a random code from the site; a second business with the same name is refused, brackets and capitals included', async () => {
   const admin = await asAdmin();
-  const add = (name) => api('post', '/api/admin/bannerAds/businesses', admin).send({ name, contact: { email: 'owner@test.dev' }, businessId: 'BIZ-MINE' });
+  let n = 0;
+  const add = (name) => api('post', '/api/admin/bannerAds/businesses', admin).send({ name, contact: { email: `owner${n++}@test.dev` }, businessId: 'BIZ-MINE' });
 
   const first = await add('Desify (our own ads)');
   expect(first.status).toBe(201);
@@ -439,6 +440,44 @@ test('a business gets a random code from the site; a second business with the sa
   const put = (name) => api('put', `/api/admin/bannerAds/businesses/${id}`, admin).send({ name });
   expect((await put('desify OUR own ads')).status).toBe(400);
   expect((await put('Desify (our own ads)')).status).toBe(200);
+});
+
+test('one ABN belongs to one business, and a shared email needs a yes first', async () => {
+  const admin = await asAdmin();
+  const add = (body) => api('post', '/api/admin/bannerAds/businesses', admin).send(body);
+  const travel = await add({ name: 'Namaste Travel', abn: '12 345 678 901', contact: { email: 'Bookings@Travel.example' } });
+  expect(travel.status).toBe(201);
+
+  // The same ABN, however it is spaced, is refused and names the business that has it.
+  const sameAbn = await add({ name: 'Namaste Tours', abn: '12345678901', contact: { email: 'tours@travel.example' } });
+  expect(sameAbn.status).toBe(400);
+  expect(sameAbn.body).toMatchObject({ code: 'ABN_IN_USE', message: 'This ABN is already used by Namaste Travel. An ABN belongs to one business.' });
+  // No ABN at all is never a clash.
+  expect((await add({ name: 'No ABN One', contact: { email: 'one@test.dev' } })).status).toBe(201);
+  expect((await add({ name: 'No ABN Two', abn: '', contact: { email: 'two@test.dev' } })).status).toBe(201);
+
+  // The same email (capitals ignored) asks first, and is saved once confirmed.
+  const shared = { name: 'Namaste Catering', contact: { email: 'bookings@travel.example' } };
+  const asked = await add(shared);
+  expect(asked.status).toBe(409);
+  expect(asked.body).toMatchObject({ code: 'EMAIL_IN_USE', usedBy: 'Namaste Travel', message: 'This email is already used by Namaste Travel. Save anyway?' });
+  const confirmed = await add({ ...shared, confirmSharedEmail: true });
+  expect(confirmed.status).toBe(201);
+
+  // A broken or missing email is refused by the server itself.
+  expect((await add({ name: 'Bad Email', contact: { email: 'not-an-email' } })).status).toBe(400);
+  expect((await add({ name: 'No Email' })).status).toBe(400);
+  expect((await add({ contact: { email: 'x@test.dev' } })).body.message).toBe('Give the business a name.');
+
+  // Editing follows the same rules and never counts a business against itself.
+  const id = confirmed.body.business.businessId;
+  const put = (body) => api('put', `/api/admin/bannerAds/businesses/${id}`, admin).send(body);
+  expect((await put({ name: 'Namaste Catering', contact: { email: 'catering@travel.example' } })).status).toBe(200);
+  expect((await put({ abn: '12 345 678 901' })).body.code).toBe('ABN_IN_USE');
+  expect((await put({ contact: { email: 'bookings@travel.example' } })).body.code).toBe('EMAIL_IN_USE');
+  expect((await put({ contact: { email: 'bookings@travel.example' }, confirmSharedEmail: true })).status).toBe(200);
+  expect((await put({ abn: '98 765 432 109' })).status).toBe(200);
+  expect((await put({ abn: '98765432109', name: 'Namaste Catering' })).status).toBe(200); // its own ABN and name
 });
 
 test('when a new random code is already taken, the site quietly picks another one', async () => {
