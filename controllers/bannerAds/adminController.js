@@ -1,5 +1,28 @@
-import { BannerBusiness, BannerPlacement, BannerAd, BannerMetrics } from '../../models/bannerAds/index.js';
+// Admin side of banner ads: businesses, ads (feature 1017: three fixed spots, places counted
+// from the ads, file checks) and the daily metrics.
+import {
+  BannerBusiness,
+  BannerAd,
+  BannerMetrics,
+  SPOTS,
+  SPOT_IDS,
+  VARIANTS,
+  AD_STATES,
+  STATE_NAMES,
+  SHOW_KINDS,
+  TAP_TYPES,
+  FILE_RULES,
+  AD_TIMEZONE,
+} from '../../models/bannerAds/index.js';
 import cloudinary from '../../utils/cloudinary.js';
+import { BANNER_UPLOAD_TYPES } from '../../middlewares/bannerUploadConfig.js';
+import { readBannerSettings, recommendedBannerSettings, BANNER_NUMBERS } from '../../services/bannerAds/bannerSettings.js';
+import { findFullBuckets, placesFor, bucketName, NATIONAL_BUCKET } from '../../services/bannerAds/places.js';
+import { isDay, startOfDay, endOfDay, today, adLabel, daysLeft } from '../../services/bannerAds/adDates.js';
+import { PURPOSES, checkFile, allOk, problemsOf } from '../../services/bannerAds/fileChecks.js';
+
+// An ad shows in the "Ending soon" list when it ends within this many days.
+const ENDING_SOON_DAYS = 14;
 
 // ===== BUSINESS MANAGEMENT =====
 
@@ -146,147 +169,221 @@ export const deleteBusiness = async (req, res) => {
   }
 };
 
-// ===== PLACEMENT MANAGEMENT =====
+// ===== AD MANAGEMENT (feature 1017) =====
 
-// Get all placements
-export const getPlacements = async (req, res) => {
-  try {
-    const query = {};
-    
-    const placements = await BannerPlacement.find(query)
-      .sort({ placementId: 1 })
-      .lean();
-    
-    res.json({ success: true, placements });
-  } catch (error) {
-    console.error('Error fetching placements:', error);
-    res.status(500).json({ success: false, message: error.message });
-  }
+const folderName = () => (process.env.NODE_ENV === 'production' ? 'tagtelugu' : 'tagtelugudev');
+const SHAPES = ['desktop', 'phone', 'box'];
+const CLOUDINARY_URL = /^https:\/\/res\.cloudinary\.com\/.+/;
+
+// Every place an ad can hold a Cloudinary file.
+const ASSET_PATHS = [
+  ...SHAPES.flatMap((s) => [`show.${s}.picture`, `show.${s}.video`]),
+  'tap.file',
+  'tap.video',
+];
+const assetsOf = (ad) =>
+  ASSET_PATHS.map((path) => path.split('.').reduce((o, k) => o?.[k], ad)).filter((a) => a?.publicId);
+const adsUsingAsset = (publicId, exceptAdId) => {
+  const query = { $or: ASSET_PATHS.map((path) => ({ [`${path}.publicId`]: publicId })) };
+  if (exceptAdId) query.adId = { $ne: exceptAdId };
+  return BannerAd.countDocuments(query);
 };
 
-// Get placement by ID
-export const getPlacementById = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const placement = await BannerPlacement.findOne({ placementId: id.toUpperCase() });
-    
-    if (!placement) {
-      return res.status(404).json({ success: false, message: 'Placement not found' });
-    }
-    
-    res.json({ success: true, placement });
-  } catch (error) {
-    console.error('Error fetching placement:', error);
-    res.status(500).json({ success: false, message: error.message });
+// Keeps only the known facts of a file the form sends back, or null when it is not a real one.
+const cleanAsset = (asset) => {
+  if (!asset || typeof asset !== 'object') return null;
+  if (typeof asset.url !== 'string' || !CLOUDINARY_URL.test(asset.url)) return null;
+  if (typeof asset.publicId !== 'string' || !asset.publicId) return null;
+  const out = { url: asset.url, publicId: asset.publicId };
+  if (['image', 'video', 'raw'].includes(asset.resourceType)) out.resourceType = asset.resourceType;
+  if (typeof asset.format === 'string') out.format = asset.format.toLowerCase();
+  for (const key of ['width', 'height', 'bytes', 'duration', 'pages']) {
+    if (typeof asset[key] === 'number' && Number.isFinite(asset[key])) out[key] = asset[key];
   }
+  if (typeof asset.originalFilename === 'string') out.originalFilename = asset.originalFilename.slice(0, 200);
+  return out;
 };
 
-// Create new placement
-export const createPlacement = async (req, res) => {
-  try {
-    console.log('=== CREATE PLACEMENT REQUEST ===');
-    console.log('Request body:', JSON.stringify(req.body, null, 2));
-    
-    // Basic validation - just check if placementId exists
-    if (!req.body.placementId) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Placement ID is required' 
-      });
-    }
-    
-    // Simply save what frontend sends - no backend calculations
-    const placement = new BannerPlacement(req.body);
-    await placement.save();
-    
-    console.log('Placement saved successfully:', placement.placementId);
-    
-    res.status(201).json({ success: true, placement });
-  } catch (error) {
-    console.error('=== CREATE PLACEMENT ERROR ===');
-    console.error('Error creating placement:', error);
-    console.error('Error stack:', error.stack);
-    console.error('Request body that caused error:', req.body);
-    res.status(400).json({ success: false, message: error.message });
-  }
+// Australian numbers only. Returns the number with spaces and brackets removed, or null.
+const cleanPhone = (value, { mobileOnly = false } = {}) => {
+  const digits = String(value || '').replace(/[\s()-]/g, '');
+  const mobile = /^(\+?61|0)4\d{8}$/;
+  const landline = /^(\+?61|0)[2378]\d{8}$/;
+  const special = /^(13\d{4}|1[38]00\d{6})$/;
+  if (mobile.test(digits)) return digits;
+  if (!mobileOnly && (landline.test(digits) || special.test(digits))) return digits;
+  return null;
 };
 
-// Update placement
-export const updatePlacement = async (req, res) => {
-  try {
-    const { id } = req.params;
-    const updates = req.body;
-    
-    // Simply update with what frontend sends - no backend calculations
-    const placement = await BannerPlacement.findOneAndUpdate(
-      { placementId: id.toUpperCase() },
-      updates,
-      { new: true, runValidators: true }
-    );
-    
-    if (!placement) {
-      return res.status(404).json({ success: false, message: 'Placement not found' });
-    }
-    
-    res.json({ success: true, placement });
-  } catch (error) {
-    console.error('Error updating placement:', error);
-    res.status(400).json({ success: false, message: error.message });
+// Reads and checks everything the ad form sends. Returns { ad } ready to save, or { errors }.
+const readAdBody = async (body, { isNew }) => {
+  const errors = [];
+  const ad = {};
+
+  ad.name = String(body.name || '').trim();
+  if (!ad.name) errors.push('Give the ad a name.');
+  else if (ad.name.length > FILE_RULES.nameMax) errors.push(`The ad name can be up to ${FILE_RULES.nameMax} characters.`);
+
+  ad.description = String(body.description || '').trim();
+  if (ad.description.length > FILE_RULES.descriptionMax) {
+    errors.push(`The description can be up to ${FILE_RULES.descriptionMax} characters.`);
   }
+
+  const business = body.businessId
+    ? await BannerBusiness.findOne({ businessId: String(body.businessId).toUpperCase() })
+    : null;
+  if (!business) errors.push('Choose the business this ad is for.');
+  else ad.businessId = String(business._id);
+
+  const spot = SPOTS[body.spot];
+  if (!spot) {
+    errors.push('Choose a spot: National strip, Local top banner or In-list box.');
+    return { errors };
+  }
+  ad.spot = spot.id;
+
+  if (spot.national) {
+    ad.states = [];
+  } else {
+    const states = Array.isArray(body.states) ? [...new Set(body.states.map((s) => String(s).toUpperCase()))] : [];
+    if (states.length === 0) errors.push('Choose at least one state.');
+    else if (states.some((s) => !AD_STATES.includes(s))) errors.push('One of the states is not an Australian state.');
+    ad.states = AD_STATES.filter((s) => states.includes(s));
+  }
+
+  const { startDate, endDate } = body;
+  if (!isDay(startDate) || !isDay(endDate)) {
+    errors.push('Choose a start date and an end date.');
+  } else if (endDate < startDate) {
+    errors.push('The end date must be on or after the start date.');
+  } else if (isNew && endDate < today()) {
+    errors.push('The end date has already passed.');
+  } else {
+    ad.schedule = { startDate, endDate, startAt: startOfDay(startDate), endAt: endOfDay(endDate) };
+  }
+
+  const kind = body.show?.kind;
+  if (!SHOW_KINDS.includes(kind)) {
+    errors.push('Choose what shows in the spot: a still picture or a moving banner.');
+  } else {
+    ad.show = { kind };
+    for (const shape of spot.variants) {
+      const label = VARIANTS[shape].label.toLowerCase();
+      const picture = cleanAsset(body.show?.[shape]?.picture);
+      const video = kind === 'moving' ? cleanAsset(body.show?.[shape]?.video) : null;
+      if (kind === 'moving' && !video) errors.push(`Add the moving banner for the ${label}.`);
+      if (!picture) {
+        errors.push(kind === 'moving' ? `Add the backup still picture for the ${label}.` : `Add the picture for the ${label}.`);
+      }
+      ad.show[shape] = { ...(picture ? { picture } : {}), ...(video ? { video } : {}) };
+    }
+  }
+
+  const type = body.tap?.type;
+  if (!TAP_TYPES.includes(type)) {
+    errors.push('Choose what happens when the ad is tapped.');
+  } else {
+    ad.tap = { type };
+    if (type === 'link') {
+      const url = String(body.tap.url || '').trim();
+      if (!/^https?:\/\/[^\s]+\.[^\s]+$/i.test(url)) errors.push('The link must be a full web address starting with https://');
+      else if (url.length > FILE_RULES.linkMax) errors.push(`The link can be up to ${FILE_RULES.linkMax} characters.`);
+      else ad.tap.url = url;
+    }
+    if (type === 'call') {
+      const phone = cleanPhone(body.tap.phone);
+      if (!phone) errors.push('Enter an Australian phone number to call, for example 0412 345 678 or 03 9123 4567.');
+      else ad.tap.phone = phone;
+    }
+    if (type === 'whatsapp') {
+      const phone = cleanPhone(body.tap.phone, { mobileOnly: true });
+      if (!phone) errors.push('Enter an Australian mobile number for WhatsApp, for example 0412 345 678.');
+      else ad.tap.phone = phone;
+    }
+    if (type === 'file') {
+      const file = cleanAsset(body.tap.file);
+      if (!file) errors.push('Add the menu or flyer file.');
+      else ad.tap.file = file;
+    }
+    if (type === 'video') {
+      const video = cleanAsset(body.tap.video);
+      if (!video) errors.push('Add the video that plays when the ad is tapped.');
+      else ad.tap.video = video;
+    }
+  }
+
+  return errors.length > 0 ? { errors } : { ad };
 };
 
-// Delete placement
-export const deletePlacement = async (req, res) => {
+// What the admin pages need to know about an ad, on top of what is stored.
+const present = (ad, business, now = new Date()) => {
+  const plain = typeof ad.toObject === 'function' ? ad.toObject() : ad;
+  return {
+    ...plain,
+    business: business ? { businessId: business.businessId, name: business.name } : null,
+    label: adLabel(plain, now),
+    daysLeft: daysLeft(plain, now),
+    hasRun: (plain.counters?.impressions || 0) > 0 || (plain.counters?.clicks || 0) > 0,
+  };
+};
+
+const businessesOf = async (ads) => {
+  const ids = [...new Set(ads.map((a) => a.businessId))];
+  const businesses = await BannerBusiness.find({ _id: { $in: ids } }).select('businessId name').lean();
+  return Object.fromEntries(businesses.map((b) => [String(b._id), b]));
+};
+
+const spotFull = (res, full) =>
+  res.status(409).json({
+    success: false,
+    code: 'SPOT_FULL',
+    message: full.map((f) => f.message).join(' '),
+    full,
+  });
+
+const newAdId = () => `AD-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+
+// GET /admin/bannerAds/config - everything the ad form and the help page read, so no number is
+// ever typed into the frontend.
+export const getAdConfig = async (req, res) => {
   try {
-    const { id } = req.params;
-    
-    const placement = await BannerPlacement.findOne({ placementId: id.toUpperCase() });
-    
-    if (!placement) {
-      return res.status(404).json({ success: false, message: 'Placement not found' });
-    }
-    
-    // Check if any ads are using this placement
-    const adCount = await BannerAd.countDocuments({ 
-      placements: id.toUpperCase() 
+    res.json({
+      success: true,
+      settings: await readBannerSettings(),
+      recommended: recommendedBannerSettings(),
+      numbers: BANNER_NUMBERS,
+      spots: SPOT_IDS.map((id) => SPOTS[id]),
+      variants: VARIANTS,
+      states: AD_STATES.map((code) => ({ code, name: STATE_NAMES[code] })),
+      rules: FILE_RULES,
+      tapTypes: TAP_TYPES,
+      timezone: AD_TIMEZONE,
+      today: today(),
     });
-    
-    if (adCount > 0) {
-      return res.status(400).json({
-        success: false,
-        message: `Cannot delete placement: ${adCount} ads are using this placement`
-      });
-    }
-    
-    await placement.deleteOne();
-    console.log(`Deleted placement: ${id}`);
-    
-    res.json({ success: true, message: 'Placement deleted successfully' });
   } catch (error) {
-    console.error('Error deleting placement:', error);
+    console.error('Error reading banner ad config:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// ===== AD MANAGEMENT =====
-
-// Get all ads
+// GET /admin/bannerAds/ads  ?businessId=BIZ-XXXX &spot= &state= &label=running|upcoming|paused|ended
 export const getAds = async (req, res) => {
   try {
-    const { businessId, placement, state } = req.query;
+    const { businessId, spot, state, label } = req.query;
     const query = {};
     if (businessId) {
-      const business = await BannerBusiness.findOne({ businessId: businessId.toUpperCase() });
-      if (business) query.businessId = business._id;
+      const business = await BannerBusiness.findOne({ businessId: String(businessId).toUpperCase() });
+      query.businessId = business ? String(business._id) : 'none';
     }
-    if (placement) query.placements = placement.toUpperCase();
-    if (state) query.targetStates = state;
-    
-    const ads = await BannerAd.find(query)
-      .populate('businessId', 'businessId name')
-      .sort({ createdAt: -1 })
-      .lean();
-    
+    if (spot) query.spot = String(spot).toUpperCase();
+    if (state) query.states = String(state).toUpperCase();
+
+    const found = await BannerAd.find(query).sort({ createdAt: -1 }).lean();
+    const byId = await businessesOf(found);
+    const now = new Date();
+    let ads = found.map((ad) => present(ad, byId[ad.businessId], now));
+    if (label) ads = ads.filter((ad) => ad.label === label);
+
     res.json({ success: true, ads });
   } catch (error) {
     console.error('Error fetching ads:', error);
@@ -294,835 +391,334 @@ export const getAds = async (req, res) => {
   }
 };
 
-// Get ad by ID
+// GET /admin/bannerAds/ads/:id
 export const getAdById = async (req, res) => {
   try {
-    const { id } = req.params;
-    const ad = await BannerAd.findOne({ adId: id.toUpperCase() })
-      .populate('businessId', 'businessId name contact');
-    
-    if (!ad) {
-      return res.status(404).json({ success: false, message: 'Ad not found' });
-    }
-    
-    res.json({ success: true, ad });
+    const ad = await BannerAd.findOne({ adId: req.params.id.toUpperCase() }).lean();
+    if (!ad) return res.status(404).json({ success: false, message: 'Ad not found' });
+    const byId = await businessesOf([ad]);
+    res.json({ success: true, ad: present(ad, byId[ad.businessId]) });
   } catch (error) {
     console.error('Error fetching ad:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
 
-// Create new ad with image upload
+// POST /admin/bannerAds/ads - JSON. Files are uploaded first (uploadAdFile) and sent here as
+// the facts that upload returned. A new ad is active (holds a place) unless status is 'paused'.
 export const createAd = async (req, res) => {
-  let desktopImages = [];
-  let mobileImages = [];
-  
   try {
-    console.log('\n=== CREATE AD REQUEST ===');
-    console.log('Request body:', JSON.stringify(req.body, null, 2));
-    console.log('Request files:', req.files);
-    
-    // Parse form data fields
-    const {
-      businessId,
-      name,
-      placements,
-      targetStates,
-      schedule,
-      status,
-      altText,
-      destinationUrl,
-      destinationType,
-      mobileAltText,
-      mobileDestinationUrl,
-      mobileDestinationType,
-      maxImpressions,
-      maxClicks
-    } = req.body;
-    
-    // Parse JSON fields
-    const parsedPlacements = placements ? JSON.parse(placements) : [];
-    const parsedTargetStates = targetStates ? JSON.parse(targetStates) : [];
-    const parsedSchedule = JSON.parse(schedule);
-    
-    // Validate dates
-    const startDate = new Date(parsedSchedule.startAt);
-    const endDate = new Date(parsedSchedule.endAt);
-    if (startDate >= endDate) {
-      return res.status(400).json({ success: false, message: 'End date must be after start date' });
+    const body = req.body || {};
+    const { ad, errors } = await readAdBody(body, { isNew: true });
+    if (errors) return res.status(400).json({ success: false, message: errors[0], errors });
+
+    ad.status = body.status === 'paused' ? 'paused' : 'active';
+    if (ad.status === 'active') {
+      const full = await findFullBuckets({
+        spot: ad.spot,
+        states: ad.states,
+        startAt: ad.schedule.startAt,
+        endAt: ad.schedule.endAt,
+        settings: await readBannerSettings(),
+      });
+      if (full.length > 0) return spotFull(res, full);
     }
-    
-    // Validate business exists
-    const business = await BannerBusiness.findById(businessId);
-    if (!business) {
-      return res.status(400).json({ success: false, message: 'Invalid business ID' });
-    }
-    
-    // Validate placements exist (only if placements provided)
-    if (parsedPlacements.length > 0) {
-      for (const placementId of parsedPlacements) {
-        // All placements are now independent
-        const placement = await BannerPlacement.findOne({ placementId });
-        
-        if (!placement) {
-          return res.status(400).json({ 
-            success: false, 
-            message: `Placement ${placementId} not found` 
-          });
-        }
-      }
-    }
-    
-    // Upload images to Cloudinary - separate desktop and mobile carousels
-    let desktopImages = [];
-    let mobileImages = [];
-    
-    if (req.files && req.files.images) {
-      const folderName = process.env.NODE_ENV === "production" ? "tagtelugu" : "tagtelugudev";
-      const files = Array.isArray(req.files.images) ? req.files.images : [req.files.images];
-      
-      console.log('\n📷 Processing images for upload:');
-      console.log('Number of files:', files.length);
-      
-      // Separate desktop and mobile files
-      // Parse image metadata if provided
-      let imageMetadata = [];
-      if (req.body.imageMetadata) {
-        try {
-          imageMetadata = JSON.parse(req.body.imageMetadata);
-          console.log('Image metadata:', imageMetadata);
-        } catch (e) {
-          console.error('Failed to parse image metadata:', e);
-        }
-      }
-      
-      const desktopFiles = [];
-      const mobileFiles = [];
-      
-      for (const file of files) {
-        console.log('\nProcessing file:', file.originalname);
-        
-        // Expected format: "desktop_0", "mobile_0", "desktop_1", etc.
-        const [imageType, indexStr] = file.originalname.split('_');
-        const index = parseInt(indexStr) || 0;
-        
-        // Find metadata for this file
-        const metadata = imageMetadata.find(m => m.type === imageType && m.index === index);
-        
-        if (imageType === 'desktop') {
-          desktopFiles.push({ 
-            file, 
-            order: index,
-            originalFilename: metadata?.originalFilename || file.originalname
-          });
-        } else if (imageType === 'mobile') {
-          mobileFiles.push({ 
-            file, 
-            order: index,
-            originalFilename: metadata?.originalFilename || file.originalname
-          });
-        }
-      }
-      
-      // Upload desktop images
-      try {
-        for (const { file, order, originalFilename } of desktopFiles.sort((a, b) => a.order - b.order)) {
-          const result = await cloudinary.uploader.upload(
-            `data:${file.mimetype};base64,${file.buffer.toString("base64")}`,
-            {
-              folder: `${folderName}/banner-ads`,
-              transformation: [{ fetch_format: "auto", quality: "auto:good" }]
-            }
-          );
-          
-          desktopImages.push({
-            imageUrl: result.secure_url,
-            publicId: result.public_id, // Store for cleanup if needed
-            order,
-            originalFilename
-          });
-          
-          console.log(`✅ Uploaded desktop image ${order}:`, result.secure_url);
-        }
-        
-        // Upload mobile images
-        for (const { file, order, originalFilename } of mobileFiles.sort((a, b) => a.order - b.order)) {
-          const result = await cloudinary.uploader.upload(
-            `data:${file.mimetype};base64,${file.buffer.toString("base64")}`,
-            {
-              folder: `${folderName}/banner-ads`,
-              transformation: [{ fetch_format: "auto", quality: "auto:good" }]
-            }
-          );
-          
-          mobileImages.push({
-            imageUrl: result.secure_url,
-            publicId: result.public_id, // Store for cleanup if needed
-            order,
-            originalFilename
-          });
-          
-          console.log(`✅ Uploaded mobile image ${order}:`, result.secure_url);
-        }
-      } catch (uploadError) {
-        console.error('Error uploading images:', uploadError);
-        // Clean up any uploaded images
-        const allImages = [...desktopImages, ...mobileImages];
-        for (const img of allImages) {
-          if (img.publicId) {
-            await cloudinary.uploader.destroy(img.publicId);
-          }
-        }
-        return res.status(500).json({ 
-          success: false, 
-          message: 'Failed to upload images' 
-        });
-      }
-    }
-    
-    // Generate adId
-    const randomStr = Math.random().toString(36).substr(2, 6).toUpperCase();
-    const adId = `AD-${randomStr}`;
-    
-    // Build ad data with new schema structure
-    const adData = {
-      adId,
-      name,
-      businessId,
-      placements: parsedPlacements,
-      targetStates: parsedTargetStates,
-      schedule: parsedSchedule,
-      status,
-      creative: {
-        desktop: {
-          images: desktopImages.map(img => ({
-            imageUrl: img.imageUrl,
-            order: img.order,
-            originalFilename: img.originalFilename
-          })),
-          altText: altText || 'Banner Image',
-          destination: {
-            type: destinationType || 'external',
-            url: destinationUrl || ''
-          }
-        }
-      }
-    }
-    
-    // Add mobile if we have mobile images or mobile-specific data
-    if (mobileImages.length > 0 || mobileAltText || mobileDestinationUrl) {
-      adData.creative.mobile = {
-        images: mobileImages.length > 0 ? mobileImages.map(img => ({
-          imageUrl: img.imageUrl,
-          order: img.order,
-          originalFilename: img.originalFilename
-        })) : [],
-        altText: mobileAltText || altText || 'Banner Image',
-        destination: {
-          type: mobileDestinationType || destinationType || 'external',
-          url: mobileDestinationUrl || destinationUrl || ''
-        }
-      };
-    }
-    
-    // Add caps if provided
-    if (maxImpressions || maxClicks) {
-      adData.caps = {};
-      if (maxImpressions) adData.caps.maxImpressions = parseInt(maxImpressions);
-      if (maxClicks) adData.caps.maxClicks = parseInt(maxClicks);
-    }
-    
-    console.log('\n📝 Final ad data before save:', JSON.stringify(adData, null, 2));
-    
-    // Create and save ad
-    const ad = new BannerAd(adData);
-    await ad.save();
-    
-    console.log('\n✅ Ad created successfully:', ad.adId);
-    console.log('Desktop images:', ad.creative.desktop.images.length);
-    console.log('Mobile images:', ad.creative.mobile?.images?.length || 0);
-    
-    // Add to placement's assignedAds array
-    for (const placementId of parsedPlacements) {
-      try {
-        // Get current placement
-        const placement = await BannerPlacement.findOne({ placementId });
-        if (!placement) {
-          console.error(`Placement ${placementId} not found`);
-          continue;
-        }
-        
-        // Calculate next order
-        const maxOrder = placement.assignedAds?.reduce((max, ad) => 
-          Math.max(max, ad.order), -1) ?? -1;
-        
-        // Add ad to placement
-        await BannerPlacement.updateOne(
-          { placementId },
-          { 
-            $push: { 
-              assignedAds: {
-                adId: ad.adId,
-                order: maxOrder + 1,
-                lastServed: null
-              }
-            }
-          }
-        );
-        
-        console.log(`Added ad ${ad.adId} to placement ${placementId} at order ${maxOrder + 1}`);
-      } catch (err) {
-        console.error(`Failed to add ad to placement ${placementId}:`, err);
-      }
-    }
-    
-    res.status(201).json({ success: true, ad });
+
+    if (body.copiedFrom) ad.copiedFrom = String(body.copiedFrom).toUpperCase().slice(0, 20);
+    ad.adId = newAdId();
+    const saved = await BannerAd.create(ad);
+    const byId = await businessesOf([saved]);
+    res.status(201).json({ success: true, ad: present(saved, byId[saved.businessId]) });
   } catch (error) {
     console.error('Error creating ad:', error);
-    
-    // Cleanup uploaded images on failure
-    console.log('\n🧹 Cleaning up uploaded images due to error...');
-    const allImages = [...desktopImages, ...mobileImages];
-    for (const img of allImages) {
-      if (img.publicId) {
-        try {
-          await cloudinary.uploader.destroy(img.publicId);
-          console.log(`Deleted image: ${img.publicId}`);
-        } catch (cleanupError) {
-          console.error('Error during image cleanup:', cleanupError);
-        }
-      }
-    }
-    
     res.status(400).json({ success: false, message: error.message });
   }
 };
 
-
-// Update ad with carousel support
+// PUT /admin/bannerAds/ads/:id - same body as create. An ended ad cannot be changed (use
+// "Book again"). Files the ad no longer uses are removed from Cloudinary.
 export const updateAd = async (req, res) => {
   try {
-    const { id } = req.params;
-    
-    console.log('\n=== UPDATE AD REQUEST (SEPARATE CAROUSELS) ===');
-    console.log('Ad ID:', id);
-    console.log('Has files:', !!req.files);
-    
-    // Find existing ad
-    const existingAd = await BannerAd.findOne({ adId: id.toUpperCase() });
-    if (!existingAd) {
-      return res.status(404).json({ success: false, message: 'Ad not found' });
+    const existing = await BannerAd.findOne({ adId: req.params.id.toUpperCase() });
+    if (!existing) return res.status(404).json({ success: false, message: 'Ad not found' });
+    if (adLabel(existing) === 'ended') {
+      return res.status(400).json({
+        success: false,
+        message: 'This ad has ended and cannot be changed. Use "Book again" to run it for new dates.',
+      });
     }
-    
-    let updateData = {};
-    let uploadedDesktopImages = [];
-    let uploadedMobileImages = [];
-    let imagesToRemove = [];
-    
-    try {
-      // Always handle as multipart when removedImages exist
-      if ((req.files && req.files.images) || req.body.removedImages) {
-        const {
-          name,
-          placements,
-          targetStates,
-          schedule,
-          status,
-          altText,
-          destinationUrl,
-          destinationType,
-          mobileAltText,
-          mobileDestinationUrl,
-          mobileDestinationType,
-          maxImpressions,
-          maxClicks,
-          notes,
-          existingImages,
-          removedImages
-        } = req.body;
-        
-        // Parse JSON fields
-        const parsedPlacements = JSON.parse(placements || '[]');
-        const parsedTargetStates = JSON.parse(targetStates || '[]');
-        const parsedSchedule = JSON.parse(schedule || '{}');
-        const parsedExistingImages = existingImages ? JSON.parse(existingImages) : [];
-        const parsedRemovedImages = removedImages ? JSON.parse(removedImages) : [];
-        
-        console.log('Received schedule:', schedule);
-        console.log('Parsed schedule:', parsedSchedule);
-        console.log('Existing ad schedule:', existingAd.schedule);
-        
-        console.log('\n=== IMAGE REMOVAL DEBUG ===');
-        console.log('Existing images to keep:', parsedExistingImages.length);
-        console.log('Images to remove:', parsedRemovedImages.length);
-        console.log('Removed images details:', JSON.stringify(parsedRemovedImages, null, 2));
-        console.log('Alt text received:', { altText, mobileAltText });
-        
-        // Log existing creative structure
-        console.log('\nExisting creative structure:');
-        console.log('Desktop images:', existingAd.creative?.desktop?.images?.length || 0);
-        console.log('Mobile images:', existingAd.creative?.mobile?.images?.length || 0);
-        
-        // Track images to remove from Cloudinary
-        imagesToRemove = parsedRemovedImages;
-        
-        // Upload new images
-        const folderName = process.env.NODE_ENV === "production" ? "tagtelugu" : "tagtelugudev";
-        const files = req.files?.images ? (Array.isArray(req.files.images) ? req.files.images : [req.files.images]) : [];
-        
-        // Parse image metadata if provided
-        let imageMetadata = [];
-        if (req.body.imageMetadata) {
-          try {
-            imageMetadata = JSON.parse(req.body.imageMetadata);
-            console.log('Image metadata:', imageMetadata);
-          } catch (e) {
-            console.error('Failed to parse image metadata:', e);
-          }
-        }
-        
-        // Separate desktop and mobile images
-        const desktopFiles = [];
-        const mobileFiles = [];
-        
-        for (const file of files) {
-          const [imageType, indexStr] = file.originalname.split('_');
-          const index = parseInt(indexStr) || 0;
-          
-          // Find metadata for this file
-          const metadata = imageMetadata.find(m => m.type === imageType && m.index === index);
-          
-          if (imageType === 'desktop') {
-            desktopFiles.push({ 
-              file, 
-              index,
-              originalFilename: metadata?.originalFilename || file.originalname
-            });
-          } else if (imageType === 'mobile') {
-            mobileFiles.push({ 
-              file, 
-              index,
-              originalFilename: metadata?.originalFilename || file.originalname
-            });
-          }
-        }
-        
-        // Upload desktop images
-        for (const { file, index, originalFilename } of desktopFiles) {
-          try {
-            const result = await cloudinary.uploader.upload(
-              `data:${file.mimetype};base64,${file.buffer.toString("base64")}`,
-              {
-                folder: `${folderName}/banner-ads`,
-                transformation: [{ fetch_format: "auto", quality: "auto:good" }]
-              }
-            );
-            
-            uploadedDesktopImages.push({
-              imageUrl: result.secure_url,
-              publicId: result.public_id,
-              order: index,
-              originalFilename
-            });
-            
-            console.log(`✅ Uploaded desktop image for index ${index}`);
-          } catch (uploadError) {
-            console.error('Error uploading desktop image:', uploadError);
-            // Clean up any uploaded images on error
-            for (const img of [...uploadedDesktopImages, ...uploadedMobileImages]) {
-              if (img.publicId) {
-                await cloudinary.uploader.destroy(img.publicId);
-              }
-            }
-            throw uploadError;
-          }
-        }
-        
-        // Upload mobile images
-        for (const { file, index, originalFilename } of mobileFiles) {
-          try {
-            const result = await cloudinary.uploader.upload(
-              `data:${file.mimetype};base64,${file.buffer.toString("base64")}`,
-              {
-                folder: `${folderName}/banner-ads`,
-                transformation: [{ fetch_format: "auto", quality: "auto:good" }]
-              }
-            );
-            
-            uploadedMobileImages.push({
-              imageUrl: result.secure_url,
-              publicId: result.public_id,
-              order: index,
-              originalFilename
-            });
-            
-            console.log(`✅ Uploaded mobile image for index ${index}`);
-          } catch (uploadError) {
-            console.error('Error uploading mobile image:', uploadError);
-            // Clean up any uploaded images on error
-            for (const img of [...uploadedDesktopImages, ...uploadedMobileImages]) {
-              if (img.publicId) {
-                await cloudinary.uploader.destroy(img.publicId);
-              }
-            }
-            throw uploadError;
-          }
-        }
-        
-        // Build complete image arrays for desktop and mobile
-        const existingCreative = existingAd.creative;
-        
-        // Desktop images
-        const desktopImages = [];
-        if (existingCreative?.desktop?.images) {
-          console.log('\nProcessing existing desktop images:');
-          existingCreative.desktop.images.forEach((img, idx) => {
-            const removed = parsedRemovedImages.some(r => 
-              r.imageType === 'desktop' && r.index === idx
-            );
-            console.log(`Desktop image ${idx}: ${removed ? 'REMOVED' : 'KEPT'}`);
-            if (!removed) {
-              desktopImages.push(img);
-            }
-          });
-        }
-        
-        // Add new desktop images
-        uploadedDesktopImages.forEach(newImg => {
-          desktopImages.push({
-            imageUrl: newImg.imageUrl,
-            order: newImg.order,
-            originalFilename: newImg.originalFilename
-          });
-        });
-        
-        // Mobile images
-        const mobileImages = [];
-        if (existingCreative?.mobile?.images) {
-          console.log('\nProcessing existing mobile images:');
-          existingCreative.mobile.images.forEach((img, idx) => {
-            const removed = parsedRemovedImages.some(r => 
-              r.imageType === 'mobile' && r.index === idx
-            );
-            console.log(`Mobile image ${idx}: ${removed ? 'REMOVED' : 'KEPT'} - URL: ${img.imageUrl}`);
-            if (!removed) {
-              mobileImages.push(img);
-            } else {
-              console.log(`  -> Will delete from Cloudinary: ${img.imageUrl}`);
-            }
-          });
-        }
-        
-        // Add new mobile images
-        uploadedMobileImages.forEach(newImg => {
-          mobileImages.push({
-            imageUrl: newImg.imageUrl,
-            order: newImg.order,
-            originalFilename: newImg.originalFilename
-          });
-        });
-        
-        // Sort by order and then recalculate order to ensure sequential numbering
-        desktopImages.sort((a, b) => (a.order || 0) - (b.order || 0));
-        desktopImages.forEach((img, index) => {
-          img.order = index;
-        });
-        
-        mobileImages.sort((a, b) => (a.order || 0) - (b.order || 0));
-        mobileImages.forEach((img, index) => {
-          img.order = index;
-        });
-        
-        // Build update data - only include fields that are provided
-        updateData = {};
-        
-        if (name) updateData.name = name;
-        if (parsedPlacements.length > 0) updateData.placements = parsedPlacements;
-        if (parsedTargetStates !== undefined) updateData.targetStates = parsedTargetStates;
-        if (status) updateData.status = status;
-        if (Object.keys(parsedSchedule).length > 0) updateData.schedule = parsedSchedule;
-        
-        // Update creative with new structure - separate desktop and mobile
-        updateData['creative'] = {};
-        
-        // Handle desktop creative
-        if (desktopImages.length > 0) {
-          updateData.creative.desktop = {
-            images: desktopImages,
-            altText: altText || existingCreative?.desktop?.altText || 'Banner Image',
-            destination: {
-              type: destinationType || existingCreative?.desktop?.destination?.type || 'external',
-              url: destinationUrl || existingCreative?.desktop?.destination?.url || ''
-            }
-          };
-        } else {
-          // No desktop images left - explicitly remove desktop creative
-          updateData.creative.desktop = null;
-          console.log('No desktop images remaining - setting desktop creative to null');
-        }
-        
-        // Validate we'll have at least one creative after update
-        if (desktopImages.length === 0 && mobileImages.length === 0) {
-          return res.status(400).json({
-            success: false,
-            message: 'Cannot remove all images. Ad must have at least desktop or mobile images.'
-          });
-        }
-        
-        // Handle mobile creative
-        console.log(`\nMobile images after processing: ${mobileImages.length}`);
-        if (mobileImages.length > 0) {
-          // We have mobile images, so keep mobile creative
-          updateData.creative.mobile = {
-            images: mobileImages,
-            altText: mobileAltText || altText || existingCreative?.mobile?.altText || 'Banner Image',
-            destination: {
-              type: mobileDestinationType || destinationType || existingCreative?.mobile?.destination?.type || 'external',
-              url: mobileDestinationUrl || destinationUrl || existingCreative?.mobile?.destination?.url || ''
-            }
-          };
-          console.log('Keeping mobile creative with images');
-        } else {
-          // No mobile images left - explicitly remove mobile creative
-          updateData.creative.mobile = null;
-          console.log('No mobile images remaining - setting mobile creative to null');
-        }
-        
-        // Update caps if provided
-        if (maxImpressions || maxClicks) {
-          updateData.caps = {};
-          if (maxImpressions) updateData.caps.maxImpressions = parseInt(maxImpressions);
-          if (maxClicks) updateData.caps.maxClicks = parseInt(maxClicks);
-        }
-        
-        if (notes !== undefined) {
-          updateData.notes = notes;
-        }
-        
-      } else {
-        // Regular JSON update without images
-        const { removedImages, ...restBody } = req.body;
-        updateData = restBody;
-        
-        if (removedImages) {
-          imagesToRemove = JSON.parse(removedImages);
-        }
-        
-        delete updateData.businessId; // Don't allow changing businessId
-      }
-      
-      // Update the ad
-      let updateQuery = updateData;
-      const unsetFields = {};
-      
-      // Check if we need to unset desktop or mobile
-      if (updateData.creative) {
-        const { desktop, mobile, ...restCreative } = updateData.creative;
-        const setCreative = { ...restCreative };
-        
-        // Handle desktop
-        if (desktop === null) {
-          unsetFields['creative.desktop'] = 1;
-          console.log('Will unset creative.desktop');
-        } else if (desktop) {
-          setCreative.desktop = desktop;
-        }
-        
-        // Handle mobile
-        if (mobile === null) {
-          unsetFields['creative.mobile'] = 1;
-          console.log('Will unset creative.mobile');
-        } else if (mobile) {
-          setCreative.mobile = mobile;
-        }
-        
-        // Build the update query
-        updateQuery = updateData;
-        
-        // Handle creative separately to allow unsetting mobile/desktop
-        if (Object.keys(unsetFields).length > 0) {
-          // Use a raw MongoDB update to handle both $set and $unset
-          const update = {};
-          
-          // Set all regular fields
-          for (const [key, value] of Object.entries(updateData)) {
-            if (key !== 'creative') {
-              update[key] = value;
-            }
-          }
-          
-          // Set creative fields that exist
-          if (desktop) update['creative.desktop'] = desktop;
-          if (mobile) update['creative.mobile'] = mobile;
-          
-          // Construct the final query with both $set and $unset
-          updateQuery = {
-            $set: update,
-            $unset: unsetFields
-          };
-        }
-      }
-      
-      // For creative updates with unset operations, we need to handle it differently
-      let updatedAd;
-      if (Object.keys(unsetFields || {}).length > 0 && updateQuery.$unset) {
-        // When using $unset, validation might fail for required fields
-        // So we do a two-step update
-        updatedAd = await BannerAd.findOneAndUpdate(
-          { adId: id.toUpperCase() },
-          updateQuery,
-          { new: true, runValidators: false } // Skip validation for unset operations
-        ).populate('businessId', 'businessId name');
-      } else {
-        updatedAd = await BannerAd.findOneAndUpdate(
-          { adId: id.toUpperCase() },
-          updateQuery,
-          { new: true, runValidators: true }
-        ).populate('businessId', 'businessId name');
-      }
-      
-      // Delete removed images from Cloudinary
-      if (imagesToRemove.length > 0) {
-        console.log('\n🗑️ Deleting removed images from Cloudinary...');
-        console.log('Images to remove:', imagesToRemove);
-        
-        // Helper to extract publicId from Cloudinary URL
-        const extractPublicId = (url) => {
-          if (!url) return null;
-          // Match pattern: /v{version}/{folder}/{publicId}.{extension}
-          const matches = url.match(/\/v\d+\/(.+)\.(\w+)$/);
-          return matches ? matches[1] : null;
-        };
-        
-        for (const img of imagesToRemove) {
-          console.log(`\nProcessing removal for ${img.imageType} image:`);
-          console.log('  Image data:', JSON.stringify(img, null, 2));
-          
-          // Extract publicId from URL if not provided
-          const publicId = img.publicId || extractPublicId(img.url);
-          console.log(`  Extracted publicId: ${publicId}`);
-          console.log(`  From URL: ${img.url}`);
-          
-          if (publicId) {
-            try {
-              const result = await cloudinary.uploader.destroy(publicId);
-              console.log(`  Cloudinary response:`, result);
-              if (result.result === 'ok') {
-                console.log(`✅ Successfully deleted ${img.imageType} image: ${publicId}`);
-              } else {
-                console.log(`❌ Cloudinary did not delete ${publicId}. Result: ${result.result}`);
-              }
-            } catch (delError) {
-              console.error(`❌ Failed to delete ${publicId}:`, delError.message);
-            }
-          } else {
-            console.error(`❌ Could not extract publicId for image: ${img.url}`);
-          }
-        }
-      }
-      
-      console.log('\n✅ Ad updated successfully');
-      res.json({ success: true, ad: updatedAd });
-      
-    } catch (error) {
-      // Cleanup uploaded images on error
-      for (const img of [...uploadedDesktopImages, ...uploadedMobileImages]) {
-        if (img.publicId) {
-          await cloudinary.uploader.destroy(img.publicId);
-        }
-      }
-      throw error;
+
+    const { ad, errors } = await readAdBody(req.body || {}, { isNew: false });
+    if (errors) return res.status(400).json({ success: false, message: errors[0], errors });
+
+    if (existing.status === 'active') {
+      const full = await findFullBuckets({
+        spot: ad.spot,
+        states: ad.states,
+        startAt: ad.schedule.startAt,
+        endAt: ad.schedule.endAt,
+        excludeAdId: existing.adId,
+        settings: await readBannerSettings(),
+      });
+      if (full.length > 0) return spotFull(res, full);
     }
+
+    const before = assetsOf(existing.toObject());
+    // show and tap are replaced whole: a shape or tap detail the ad no longer has is cleared.
+    const { show, tap, ...rest } = ad;
+    existing.set(rest);
+    existing.set('show.kind', show.kind);
+    for (const shape of SHAPES) existing.set(`show.${shape}`, show[shape]);
+    for (const key of ['type', 'url', 'phone', 'file', 'video']) existing.set(`tap.${key}`, tap[key]);
+    await existing.save();
+
+    const kept = new Set(assetsOf(existing.toObject()).map((a) => a.publicId));
+    await removeAssets(before.filter((a) => !kept.has(a.publicId)), existing.adId);
+
+    const byId = await businessesOf([existing]);
+    res.json({ success: true, ad: present(existing, byId[existing.businessId]) });
   } catch (error) {
     console.error('Error updating ad:', error);
     res.status(400).json({ success: false, message: error.message });
   }
 };
 
-// Delete ad
+// PATCH /admin/bannerAds/ads/:id/status  body: { action: 'pause' | 'activate' | 'end' }
+// Pausing frees the ad's place; activating needs a free place again; ending is final.
+export const changeAdStatus = async (req, res) => {
+  try {
+    const ad = await BannerAd.findOne({ adId: req.params.id.toUpperCase() });
+    if (!ad) return res.status(404).json({ success: false, message: 'Ad not found' });
+    const { action } = req.body || {};
+    const label = adLabel(ad);
+
+    if (!['pause', 'activate', 'end'].includes(action)) {
+      return res.status(400).json({ success: false, message: 'action must be pause, activate or end' });
+    }
+    if (label === 'ended') {
+      return res.status(400).json({
+        success: false,
+        message: 'This ad has ended. Use "Book again" to run it for new dates.',
+      });
+    }
+
+    if (action === 'pause') {
+      ad.status = 'paused';
+    } else if (action === 'end') {
+      ad.status = 'ended';
+      ad.endedAt = new Date();
+    } else {
+      if (ad.status !== 'paused') return res.status(400).json({ success: false, message: 'This ad is not paused.' });
+      const full = await findFullBuckets({
+        spot: ad.spot,
+        states: ad.states,
+        startAt: ad.schedule.startAt,
+        endAt: ad.schedule.endAt,
+        excludeAdId: ad.adId,
+        settings: await readBannerSettings(),
+      });
+      if (full.length > 0) return spotFull(res, full);
+      ad.status = 'active';
+    }
+
+    await ad.save();
+    const byId = await businessesOf([ad]);
+    res.json({ success: true, ad: present(ad, byId[ad.businessId]) });
+  } catch (error) {
+    console.error('Error changing ad status:', error);
+    res.status(400).json({ success: false, message: error.message });
+  }
+};
+
+// Removes files from Cloudinary unless another ad (a "Book again" copy) still uses them.
+// Never throws: a failed clean-up must not fail the save or delete it follows.
+const removeAssets = async (assets, exceptAdId) => {
+  for (const asset of assets) {
+    try {
+      if ((await adsUsingAsset(asset.publicId, exceptAdId)) > 0) continue;
+      await cloudinary.uploader.destroy(asset.publicId, { resource_type: asset.resourceType || 'image' });
+    } catch (error) {
+      console.error('Could not remove banner ad file from Cloudinary:', asset.publicId, error.message);
+    }
+  }
+};
+
+// DELETE /admin/bannerAds/ads/:id - only for an ad that was never shown. An ad that has run is
+// ended instead, so its numbers stay for the report.
 export const deleteAd = async (req, res) => {
   try {
-    const { id } = req.params;
-    
-    const ad = await BannerAd.findOne({ adId: id.toUpperCase() });
-    
-    if (!ad) {
-      return res.status(404).json({ success: false, message: 'Ad not found' });
+    const ad = await BannerAd.findOne({ adId: req.params.id.toUpperCase() });
+    if (!ad) return res.status(404).json({ success: false, message: 'Ad not found' });
+
+    const counted = (ad.counters?.impressions || 0) > 0 || (ad.counters?.clicks || 0) > 0;
+    const hasMetrics = (await BannerMetrics.countDocuments({ adId: ad.adId })) > 0;
+    if (counted || hasMetrics) {
+      return res.status(400).json({
+        success: false,
+        code: 'AD_HAS_RUN',
+        message: 'This ad has been shown to visitors, so it cannot be deleted - its numbers are kept for the report. End it instead.',
+      });
     }
-    
-    // Delete images from Cloudinary
-    const deletePromises = [];
-    
-    // Extract publicId from Cloudinary URL
-    const extractPublicId = (url) => {
-      if (!url) return null;
-      const matches = url.match(/\/v\d+\/(.+)\.\w+$/);
-      return matches ? matches[1] : null;
-    };
-    
-    // Check and delete images based on new schema structure
-    if (ad.creative) {
-      // Handle desktop images
-      if (ad.creative.desktop?.images && Array.isArray(ad.creative.desktop.images)) {
-        for (const img of ad.creative.desktop.images) {
-          if (img.imageUrl) {
-            const publicId = extractPublicId(img.imageUrl);
-            if (publicId) {
-              deletePromises.push(cloudinary.uploader.destroy(publicId));
-            }
-          }
-        }
-      }
-      
-      // Handle mobile images
-      if (ad.creative.mobile?.images && Array.isArray(ad.creative.mobile.images)) {
-        for (const img of ad.creative.mobile.images) {
-          if (img.imageUrl) {
-            const publicId = extractPublicId(img.imageUrl);
-            if (publicId) {
-              deletePromises.push(cloudinary.uploader.destroy(publicId));
-            }
-          }
-        }
-      }
-    }
-    
-    // Wait for all image deletions
-    if (deletePromises.length > 0) {
-      try {
-        await Promise.all(deletePromises);
-        console.log(`Deleted ${deletePromises.length} images from Cloudinary for ad ${id}`);
-      } catch (imgError) {
-        console.error('Error deleting images from Cloudinary:', imgError);
-        // Continue with ad deletion even if image deletion fails
-      }
-    }
-    
-    // Remove from placement's assignedAds arrays
-    const placements = ad.placements || [];
-    for (const placementId of placements) {
-      try {
-        await BannerPlacement.updateOne(
-          { placementId },
-          { 
-            $pull: { 
-              assignedAds: { adId: ad.adId }
-            }
-          }
-        );
-        
-        console.log(`Removed ad ${ad.adId} from placement ${placementId}`);
-      } catch (err) {
-        console.error(`Failed to remove ad from placement ${placementId}:`, err);
-      }
-    }
-    
-    // Delete the ad from database
+
+    const assets = assetsOf(ad.toObject());
     await ad.deleteOne();
-    
-    res.json({ success: true, message: 'Ad and associated images deleted successfully' });
+    await removeAssets(assets);
+    res.json({ success: true, message: 'Ad deleted' });
   } catch (error) {
     console.error('Error deleting ad:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// GET /admin/bannerAds/board - "what runs where" today, and the ads ending in the next 14 days.
+export const getBoard = async (req, res) => {
+  try {
+    const now = new Date();
+    const settings = await readBannerSettings();
+    const holding = await BannerAd.find({ status: 'active', 'schedule.endAt': { $gte: now } }).lean();
+    const byId = await businessesOf(holding);
+    const brief = (ad) => ({
+      adId: ad.adId,
+      name: ad.name,
+      businessName: byId[ad.businessId]?.name || 'Unknown business',
+      startDate: ad.schedule.startDate,
+      endDate: ad.schedule.endDate,
+    });
+
+    const spots = SPOT_IDS.map((id) => {
+      const spot = SPOTS[id];
+      const places = placesFor(id, settings);
+      const mine = holding.filter((ad) => ad.spot === id);
+      const row = (bucket, ads) => {
+        const running = ads.filter((ad) => ad.schedule.startAt <= now);
+        const upcoming = ads.filter((ad) => ad.schedule.startAt > now);
+        return {
+          state: bucket,
+          stateName: bucketName(bucket),
+          places,
+          taken: running.length,
+          free: Math.max(places - running.length, 0),
+          running: running.map(brief),
+          upcoming: upcoming.map(brief),
+        };
+      };
+      return {
+        id,
+        name: spot.name,
+        national: spot.national,
+        on: settings[spot.switchName],
+        places,
+        rows: spot.national
+          ? [row(NATIONAL_BUCKET, mine)]
+          : AD_STATES.map((state) => row(state, mine.filter((ad) => ad.states.includes(state)))),
+      };
+    });
+
+    const endingSoon = holding
+      .filter((ad) => ad.schedule.startAt <= now && daysLeft(ad, now) <= ENDING_SOON_DAYS)
+      .sort((a, b) => (a.schedule.endDate < b.schedule.endDate ? -1 : 1))
+      .map((ad) => ({
+        ...brief(ad),
+        spot: ad.spot,
+        spotName: SPOTS[ad.spot].name,
+        states: ad.states,
+        daysLeft: daysLeft(ad, now),
+      }));
+
+    res.json({ success: true, today: today(now), endingSoonDays: ENDING_SOON_DAYS, spots, endingSoon });
+  } catch (error) {
+    console.error('Error building the banner ad board:', error);
+    res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ===== FILE UPLOAD =====
+
+const uploadToCloudinary = (buffer, options) =>
+  new Promise((resolve, reject) => {
+    const stream = cloudinary.uploader.upload_stream(options, (error, result) => (error ? reject(error) : resolve(result)));
+    stream.end(buffer);
+  });
+
+// POST /admin/bannerAds/upload - multipart: file, purpose (picture | moving | flyer | tapVideo)
+// and, for picture and moving, variant (desktop | phone | box). Replies with the checks, each OK
+// or NOT OK. A file that fails any check is not kept.
+export const uploadAdFile = async (req, res) => {
+  try {
+    const { purpose, variant } = req.body || {};
+    const file = req.file;
+    if (!file) return res.status(400).json({ success: false, code: 'FILE_NOT_OK', message: 'No file was sent.' });
+    if (!PURPOSES.includes(purpose)) {
+      return res.status(400).json({ success: false, message: 'purpose must be picture, moving, flyer or tapVideo' });
+    }
+    const shaped = purpose === 'picture' || purpose === 'moving';
+    if (shaped && !VARIANTS[variant]) {
+      return res.status(400).json({ success: false, message: 'variant must be desktop, phone or box' });
+    }
+
+    const settings = await readBannerSettings();
+    const format = BANNER_UPLOAD_TYPES[file.mimetype];
+    const notOk = (checks) =>
+      res.status(400).json({
+        success: false,
+        code: 'FILE_NOT_OK',
+        message: `This file cannot be used. ${problemsOf(checks).join('; ')}.`,
+        checks,
+      });
+
+    // Type and weight are known before the upload, so a wrong file is refused without sending it on.
+    const early = checkFile({ purpose, variant, meta: { format, bytes: file.size }, settings }).filter((c) =>
+      ['Type', 'Weight'].includes(c.name)
+    );
+    if (!allOk(early)) return notOk(early);
+
+    const resourceType = format === 'mp4' ? 'video' : 'image';
+    const result = await uploadToCloudinary(file.buffer, {
+      folder: `${folderName()}/banner-ads`,
+      resource_type: resourceType,
+    });
+
+    const asset = {
+      url: result.secure_url,
+      publicId: result.public_id,
+      resourceType,
+      format: (result.format || format).toLowerCase(),
+      width: result.width,
+      height: result.height,
+      bytes: result.bytes || file.size,
+      ...(result.duration ? { duration: Number(result.duration) } : {}),
+      ...(result.pages ? { pages: result.pages } : {}),
+      originalFilename: file.originalname,
+    };
+
+    const checks = checkFile({ purpose, variant, meta: asset, settings });
+    if (!allOk(checks)) {
+      await cloudinary.uploader.destroy(asset.publicId, { resource_type: resourceType }).catch(() => {});
+      return notOk(checks);
+    }
+
+    res.status(201).json({ success: true, asset, checks });
+  } catch (error) {
+    console.error('Error uploading banner ad file:', error);
+    res.status(500).json({ success: false, message: 'The file could not be uploaded. Please try again.' });
+  }
+};
+
+// POST /admin/bannerAds/delete-asset  body: { publicId, resourceType } - for a file that was
+// uploaded on the form and then swapped before saving. A file a saved ad uses is never removed.
+export const deleteAdFile = async (req, res) => {
+  try {
+    const { publicId, resourceType } = req.body || {};
+    if (typeof publicId !== 'string' || !publicId.startsWith(`${folderName()}/banner-ads/`)) {
+      return res.status(400).json({ success: false, message: 'Not a banner ad file.' });
+    }
+    if ((await adsUsingAsset(publicId)) > 0) {
+      return res.json({ success: true, message: 'File is in use by a saved ad; kept.' });
+    }
+    await cloudinary.uploader.destroy(publicId, { resource_type: resourceType === 'video' ? 'video' : 'image' });
+    res.json({ success: true, message: 'File removed' });
+  } catch (error) {
+    console.error('Error deleting banner ad file:', error);
     res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -1223,57 +819,6 @@ export const getMetricsByBusiness = async (req, res) => {
   }
 };
 
-// Check and mark expired ads
-export const checkExpiredAds = async (req, res) => {
-  try {
-    console.log('=== CHECKING FOR EXPIRED ADS ===');
-    const now = new Date();
-    
-    // Find all active ads that should be expired
-    const expiredAds = await BannerAd.find({
-      status: 'active',
-      'schedule.endAt': { $lt: now }
-    }).select('adId name businessId schedule.endAt');
-    
-    console.log(`Found ${expiredAds.length} expired ads to update`);
-    
-    if (expiredAds.length > 0) {
-      // Update them to expired status
-      const result = await BannerAd.updateMany(
-        {
-          status: 'active',
-          'schedule.endAt': { $lt: now }
-        },
-        {
-          status: 'expired',
-          $push: {
-            notes: `Auto-expired on ${now.toISOString()} - Schedule ended ${expiredAds.length > 1 ? '(batch update)' : ''}`
-          }
-        }
-      );
-      
-      console.log('Update result:', result);
-    }
-    
-    res.json({
-      success: true,
-      expired: expiredAds,
-      count: expiredAds.length,
-      message: expiredAds.length > 0 
-        ? `Successfully marked ${expiredAds.length} ad${expiredAds.length > 1 ? 's' : ''} as expired`
-        : 'No expired ads found'
-    });
-    
-  } catch (error) {
-    console.error('Error checking expired ads:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: 'Failed to check expired ads',
-      error: error.message 
-    });
-  }
-};
-
 // Get metrics by placement
 export const getMetricsByPlacement = async (req, res) => {
   try {
@@ -1303,119 +848,5 @@ export const getMetricsByPlacement = async (req, res) => {
   } catch (error) {
     console.error('Error fetching placement metrics:', error);
     res.status(500).json({ success: false, message: error.message });
-  }
-};
-
-// ===== IMAGE UPLOAD =====
-
-// Upload banner ad images to Cloudinary
-export const uploadBannerImages = async (req, res) => {
-  try {
-    const { layout } = req.body;
-    const folderName = process.env.NODE_ENV === "production" ? "tagtelugu" : "tagtelugudev";
-    
-    // Check if files were uploaded
-    if (!req.files || !req.files.images || req.files.images.length === 0) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'No images provided' 
-      });
-    }
-    
-    const uploadedImages = {};
-    
-    // Upload images for the specified layout
-    for (const file of req.files.images) {
-      // The originalname contains the key we set in frontend
-      const fileKey = file.originalname;
-      
-      // Determine the image type based on the key
-      // Expected format: fullDesktop, fullMobile, halfDesktop, halfMobile
-      const isFullLayout = fileKey.startsWith('full');
-      const isMobile = fileKey.includes('Mobile');
-      
-      // Only process images for the requested layout
-      if ((layout === 'full' && !isFullLayout) || (layout === 'half' && isFullLayout)) {
-        continue;
-      }
-      
-      try {
-        // Upload to Cloudinary
-        const result = await cloudinary.uploader.upload(
-          `data:${file.mimetype};base64,${file.buffer.toString("base64")}`,
-          {
-            folder: `${folderName}/banner-ads`,
-            transformation: [{ fetch_format: "auto", quality: "auto:good" }],
-            // Let Cloudinary auto-optimize without fixed dimensions
-            crop: "fit",
-            quality: "auto"
-          }
-        );
-        
-        // Store the uploaded image URL
-        const key = isMobile ? 'mobile' : 'desktop';
-        if (!uploadedImages[layout]) uploadedImages[layout] = {};
-        uploadedImages[layout][key] = {
-          url: result.secure_url,
-          publicId: result.public_id
-        };
-        
-      } catch (uploadError) {
-        console.error('Error uploading image:', uploadError);
-        // Clean up already uploaded images
-        for (const layoutKey in uploadedImages) {
-          for (const deviceKey in uploadedImages[layoutKey]) {
-            if (uploadedImages[layoutKey][deviceKey].publicId) {
-              await cloudinary.uploader.destroy(uploadedImages[layoutKey][deviceKey].publicId);
-            }
-          }
-        }
-        return res.status(500).json({ 
-          success: false, 
-          message: 'Failed to upload images' 
-        });
-      }
-    }
-    
-    res.json({ 
-      success: true, 
-      images: uploadedImages,
-      message: 'Images uploaded successfully' 
-    });
-    
-  } catch (error) {
-    console.error('Error in uploadBannerImages:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: error.message 
-    });
-  }
-};
-
-// Delete banner ad images from Cloudinary
-export const deleteBannerImage = async (req, res) => {
-  try {
-    const { publicId } = req.body;
-    
-    if (!publicId) {
-      return res.status(400).json({ 
-        success: false, 
-        message: 'Public ID is required' 
-      });
-    }
-    
-    await cloudinary.uploader.destroy(publicId);
-    
-    res.json({ 
-      success: true, 
-      message: 'Image deleted successfully' 
-    });
-    
-  } catch (error) {
-    console.error('Error deleting image:', error);
-    res.status(500).json({ 
-      success: false, 
-      message: error.message 
-    });
   }
 };

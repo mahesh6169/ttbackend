@@ -5,7 +5,7 @@
 import './setup.env.js';
 import mongoose from 'mongoose';
 import PaidTicket from '../models/paidTicket.js';
-import { createOrganiser, createUser, createFreeEvent, createPaidEvent, createFreeRegistration, createPaidTicket, createThread, createStore, createCampaign, createBannerRailAd, createPartnerStore, createDeal, createAdvert } from './helpers/factories.js';
+import { createOrganiser, createUser, createFreeEvent, createPaidEvent, createFreeRegistration, createPaidTicket, createThread, createStore, createCampaign, createPartnerStore, createDeal, createAdvert } from './helpers/factories.js';
 
 await mongoose.connect(process.env.MONGO_URI);
 await mongoose.connection.dropDatabase();
@@ -691,11 +691,6 @@ const seoListing = await createAdvert(organiser, { title: 'E2E SEO Listing' });
 for (let i = 1; i <= 13; i++) {
   await createAdvert(organiser, { title: `E2E Landing Listing ${String(i).padStart(2, '0')}` });
 }
-
-// Side-rail banner ads (LEFT + RIGHT), national + active, so the layout-tiers spec can prove
-// the ad rails are desktop-only (they render on lg+ once an ad is servable).
-await createBannerRailAd('LEFT');
-await createBannerRailAd('RIGHT');
 
 // Sales-cutoff spec (fix-events-sales-cutoff.md AC8/AC9): a paid event whose sales window
 // has passed (dateTime 2 days ago, expiryDate still in the future so it is not "past" yet).

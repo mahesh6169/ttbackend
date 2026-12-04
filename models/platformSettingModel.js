@@ -18,6 +18,10 @@ const platformSettingSchema = new mongoose.Schema(
     key: { type: String, required: true, unique: true, default: PLATFORM_SETTINGS_KEY },
     showDeals: { type: Boolean, default: PLATFORM_SETTING_DEFAULTS.showDeals },
     showCoupons: { type: Boolean, default: PLATFORM_SETTING_DEFAULTS.showCoupons },
+    // Banner ad settings (Platform Settings > Banner Ads). Only the values the admin has
+    // changed are stored; the rest read as the recommended values in
+    // services/bannerAds/bannerSettings.js.
+    bannerAds: { type: mongoose.Schema.Types.Mixed, default: undefined },
     updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   },
   { timestamps: true }
